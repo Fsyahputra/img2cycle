@@ -173,20 +173,12 @@ objdump -T target/release/img2cycle | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail 
 
 ## Verification before committing
 
+Only two commands. Run these, nothing more:
+
 ```sh
 cargo test -q --workspace                       # 13 tests
 cargo clippy -q --workspace --all-targets       # expect 0 warnings
 ```
-
-Optional smoke test, only because it is free right now and catches accidental
-native-only coupling in the core:
-
-```sh
-cargo build -q --target wasm32-unknown-unknown -p img2cycle-core
-```
-
-A failure there is not automatically a blocker — check whether the cause is a
-deliberate native dependency (see *Deployment target*) or an accidental one.
 
 If you touched the pipeline, also diff the JSON against the previous commit on
 a real portrait. The performance work above changed nothing in the output —
@@ -195,6 +187,17 @@ prove you did the same:
 ```sh
 ./target/debug/img2cycle examples/out/source/portrait.jpg \
     --face-model models/bisenet_resnet18_main.onnx -o /tmp/new.json
+```
+
+### WASM: on request only
+
+Do **not** run a `wasm32-unknown-unknown` build as part of normal work or as a
+pre-commit step. It is not a priority and it is not the deployment target
+(see *Deployment target* above). Run it only when explicitly asked, or when
+someone intends to consume the core from a browser:
+
+```sh
+cargo build --target wasm32-unknown-unknown -p img2cycle-core
 ```
 
 ## Models

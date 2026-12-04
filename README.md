@@ -267,8 +267,9 @@ cargo build -p img2cycle-core --target wasm32-unknown-unknown
 ```
 
 That property costs nothing today (no threads, no clock, no wasm-only shims) and
-is cheap to keep, so it is used as a smoke test for accidental native coupling.
-It is not a requirement: a native-only crate is acceptable if it earns its place.
+is cheap to keep, so it still builds. It is **not** part of the normal workflow
+and **not** a requirement: a native-only crate is acceptable if it earns its
+place. Build it only when a browser consumer is actually planned.
 
 ## Deploying
 
