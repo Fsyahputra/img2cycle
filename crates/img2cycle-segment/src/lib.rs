@@ -30,22 +30,31 @@ impl Segmenter {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let model = tract_onnx::onnx()
             .model_for_read(&mut std::io::Cursor::new(bytes))
-            .map_err(|e| Error::Decode(format!("onnx parse: {e}")))?
+            .map_err(|e| Error::Model(format!("onnx parse: {e}")))?
             // u2netp has a fixed 1x3x320x320 input; pinning it lets the
             // optimiser fold everything down to a static plan.
             .with_input_fact(0, f32::fact([1, 3, MODEL_INPUT, MODEL_INPUT]).into())
-            .map_err(|e| Error::Decode(format!("onnx input fact: {e}")))?
+            .map_err(|e| Error::Model(format!("onnx input fact: {e}")))?
             .into_optimized()
-            .map_err(|e| Error::Decode(format!("onnx optimise: {e}")))?
+            .map_err(|e| Error::Model(format!("onnx optimise: {e}")))?
             .into_runnable()
-            .map_err(|e| Error::Decode(format!("onnx runnable: {e}")))?;
+            .map_err(|e| Error::Model(format!("onnx runnable: {e}")))?;
 
         Ok(Segmenter { model })
     }
 
     /// Load a model from a file path.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let bytes = std::fs::read(path).map_err(|e| Error::Decode(e.to_string()))?;
+        let path = path.as_ref();
+        if !path.exists() {
+            return Err(Error::Model(format!(
+                "model file not found: {} (download u2netp.onnx first)",
+                path.display()
+            )));
+        }
+        let bytes = std::fs::read(path).map_err(|e| {
+            Error::Model(format!("cannot read {}: {e}", path.display()))
+        })?;
         Self::from_bytes(&bytes)
     }
 
@@ -74,7 +83,7 @@ impl Segmenter {
         let outputs = self
             .model
             .run(tvec!(tract_onnx::prelude::Tensor::from(input).into()))
-            .map_err(|e| Error::Decode(format!("onnx run: {e}")))?;
+            .map_err(|e| Error::Model(format!("onnx run: {e}")))?;
 
         // U²-Net emits several side outputs plus a fused one; the fused map is
         // the first output. Values are roughly in [0,1].
@@ -83,7 +92,7 @@ impl Segmenter {
             .ok_or_else(|| Error::Decode("model produced no output".into()))?;
         let saliency = output
             .to_plain_array_view::<f32>()
-            .map_err(|e| Error::Decode(format!("onnx output type: {e}")))?;
+            .map_err(|e| Error::Model(format!("onnx output type: {e}")))?;
 
         let (sh, sw) = (saliency.shape()[2], saliency.shape()[3]);
         let mut small = image::GrayImage::new(sw as u32, sh as u32);

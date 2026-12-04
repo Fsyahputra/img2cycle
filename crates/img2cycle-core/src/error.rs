@@ -37,6 +37,8 @@ impl PipelineOptions {
 pub enum Error {
     /// The input bytes could not be decoded as an image.
     Decode(String),
+    /// A segmentation model could not be loaded or run.
+    Model(String),
     /// No foreground object was found (empty or uniform image).
     NoForeground,
     /// The extracted contour was too small to analyse.
@@ -49,6 +51,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Decode(msg) => write!(f, "failed to decode image: {msg}"),
+            Error::Model(msg) => write!(f, "segmentation model: {msg}"),
             Error::NoForeground => write!(f, "no foreground object found in image"),
             Error::ContourTooSmall(n) => {
                 write!(f, "contour has only {n} point(s); need at least 3")

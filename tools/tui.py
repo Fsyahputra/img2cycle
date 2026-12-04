@@ -675,8 +675,7 @@ def render_once(state: State, console: Console, opts: argparse.Namespace) -> Gro
         analyzed_id = state.analyzed_id
         busy = state.busy
 
-    # The left pane shows the captured frame (frozen), not the live feed, so it
-    # matches exactly what the pipeline consumed.
+    # The left pane always shows the exact frame the pipeline consumed.
     source = captured if captured is not None else state.snapshot()[0]
     cam = render_camera(source, max(1, widths[0] - 4), pane_rows, zoom=state.zoom)
     msk = render_mask(mask, max(1, widths[1] - 4), pane_rows)
