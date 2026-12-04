@@ -111,6 +111,34 @@ let set = img2cycle_core::run_pipeline_from_mask(&mask, &options)?;
   closed contour.
 - A uniform image reports `NoForeground`.
 
+## TUI test bench
+
+`tools/tui.py` is a two-pane terminal bench: the left pane shows the live
+camera, the right pane animates the epicycle reconstruction from the core's
+numeric output. All maths comes from the Rust core; Python only draws.
+
+```sh
+# one-time setup
+uv venv --python 3.13 .venv
+uv pip install --python .venv/bin/python numpy opencv-python-headless rich
+
+# run (needs target/release/img2cycle built)
+.venv/bin/python tools/tui.py
+.venv/bin/python tools/tui.py --source photo.png        # still image
+.venv/bin/python tools/tui.py --once --width 120 --height 40   # single frame
+```
+
+Keys: `q` quit · `space` pause · `c` toggle circles · `r` restart cycle ·
+`+`/`-` speed · `[`/`]` zoom · `a` re-analyse.
+
+Detail notes: the preview sharpen + CLAHE before downscaling, then dithers
+with an 8×8 Bayer matrix so thin structures survive as texture. The right pane
+samples the reconstructed path at ~1.6 samples per braille dot, so the drawn
+curve keeps every wiggle the canvas can show. `--analysis-size` controls the
+square resolution handed to the core (default 512).
+
+Override the core binary location with `IMG2CYCLE_BIN=/path/to/img2cycle`.
+
 ## WebAssembly
 
 `img2cycle-core` compiles to `wasm32-unknown-unknown` (`cargo check -p

@@ -3,3 +3,6 @@
 /dist
 *.wasm
 .DS_Store
+.venv
+__pycache__/
+*.pyc
