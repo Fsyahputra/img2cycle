@@ -25,8 +25,12 @@
 use img2cycle_core::{Error, LabeledMask};
 use tract_onnx::prelude::*;
 
-/// Side length the model expects.
+/// Side length the stock model was exported at.
 pub const FACE_INPUT: usize = 512;
+
+/// Smallest input we are willing to run. Below this the class map turns to
+/// mush and small parts (brows, lips) stop being separate blobs.
+pub const FACE_INPUT_MIN: usize = 128;
 
 /// CelebAMask-HQ class names, index order.
 pub const CLASS_NAMES: [&str; 19] = [
@@ -96,20 +100,39 @@ pub fn face_groups() -> Vec<(&'static str, Vec<u8>)> {
 
 pub struct FaceParser {
     model: std::sync::Arc<TypedRunnableModel>,
+    /// Square side the network is actually run at.
+    input: usize,
 }
 
 impl FaceParser {
+    /// Load at the export resolution (512).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        Self::from_bytes_with_input(bytes, FACE_INPUT)
+    }
+
+    /// Load and run at `input` × `input`.
+    ///
+    /// BiSeNet is fully convolutional apart from its global pooling branch, so
+    /// it accepts any multiple-of-32 side. Lower resolutions cost quadratically
+    /// less time; the class map is upscaled back to the image afterwards, which
+    /// is fine because we only need the outline, not pixel-perfect edges.
+    pub fn from_bytes_with_input(bytes: &[u8], input: usize) -> Result<Self, Error> {
+        let input = input.max(FACE_INPUT_MIN);
         let model = tract_onnx::onnx()
             .model_for_read(&mut std::io::Cursor::new(bytes))
             .map_err(|e| Error::Model(format!("face onnx parse: {e}")))?
-            .with_input_fact(0, f32::fact([1, 3, FACE_INPUT, FACE_INPUT]).into())
+            .with_input_fact(0, f32::fact([1, 3, input, input]).into())
             .map_err(|e| Error::Model(format!("face onnx input: {e}")))?
             .into_optimized()
             .map_err(|e| Error::Model(format!("face onnx optimise: {e}")))?
             .into_runnable()
             .map_err(|e| Error::Model(format!("face onnx runnable: {e}")))?;
-        Ok(FaceParser { model })
+        Ok(FaceParser { model, input })
+    }
+
+    /// Side length this parser runs at.
+    pub fn input_size(&self) -> usize {
+        self.input
     }
 
     pub fn from_path(path: impl AsRef<std::path::Path>) -> Result<Self, Error> {
@@ -134,8 +157,8 @@ impl FaceParser {
         let rgb = image.to_rgb8();
         let resized = image::imageops::resize(
             &rgb,
-            FACE_INPUT as u32,
-            FACE_INPUT as u32,
+            self.input as u32,
+            self.input as u32,
             image::imageops::FilterType::Triangle,
         );
 
@@ -147,7 +170,7 @@ impl FaceParser {
         const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
         const STD: [f32; 3] = [0.229, 0.224, 0.225];
 
-        let mut input = tract_ndarray::Array4::<f32>::zeros((1, 3, FACE_INPUT, FACE_INPUT));
+        let mut input = tract_ndarray::Array4::<f32>::zeros((1, 3, self.input, self.input));
         for (x, y, px) in resized.enumerate_pixels() {
             for c in 0..3 {
                 let v = px.0[c] as f32 / 255.0;

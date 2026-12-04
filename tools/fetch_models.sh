@@ -45,6 +45,25 @@ case "$want" in
   *) echo "usage: $0 [all|u2netp|bisenet]" >&2; exit 1 ;;
 esac
 
+# The export carries two training-only auxiliary heads that cost ~23% of
+# inference time. Strip them once, into a *_main.onnx next to the original.
+if [[ -f "$DIR/bisenet_resnet18.onnx" ]]; then
+  if [[ ! -f "$DIR/bisenet_resnet18_main.onnx" ]]; then
+    py="$(dirname "$0")/../.venv/bin/python"
+    [[ -x "$py" ]] || py="$(command -v python3 || true)"
+    if [[ -n "$py" ]]; then
+      if "$py" -c "import onnx" >/dev/null 2>&1; then
+        "$py" "$(dirname "$0")/prune_face_model.py" \
+          "$DIR/bisenet_resnet18.onnx" "$DIR/bisenet_resnet18_main.onnx"
+      else
+        echo "  (skipped prune: install onnx to get a 23% faster model)"
+      fi
+    fi
+  else
+    echo "✓ bisenet_resnet18_main.onnx already present"
+  fi
+fi
+
 echo
 echo "models in $DIR"
 echo "note: bisenet_resnet18.onnx is ~53 MB — serve it from R2/CDN in"

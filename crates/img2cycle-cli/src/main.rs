@@ -50,6 +50,12 @@ struct Args {
     #[arg(long, value_name = "FACE.onnx")]
     face_model: Option<PathBuf>,
 
+    /// Square side the face model runs at. BiSeNet is fully convolutional, so
+    /// a smaller side is much faster; 512 is the export resolution. Anything
+    /// below ~192 starts merging brows/lips into a single blob.
+    #[arg(long, value_name = "PX", default_value_t = img2cycle_segment::face::FACE_INPUT)]
+    face_size: usize,
+
     /// Restrict face parts to the main ones (eyes, brows, nose, mouth, lips,
     /// face, hair). Default is every group the parser finds.
     #[arg(long)]
@@ -83,7 +89,11 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     // Face parts take precedence: one epicycle per visible face part.
     if let Some(face_model) = &args.face_model {
-        let parser = img2cycle_segment::face::FaceParser::from_path(face_model)?;
+        let model_bytes = fs::read(face_model)?;
+        let parser = img2cycle_segment::face::FaceParser::from_bytes_with_input(
+            &model_bytes,
+            args.face_size,
+        )?;
         let img = image::load_from_memory(&bytes)?;
         let labeled = parser.parse(&img)?;
 

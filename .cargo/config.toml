@@ -1,0 +1,10 @@
+# Make the fast, timing-usable build the one you get by default.
+#
+# Without this, `cargo run` uses the debug profile, which is fine for
+# compiling but runs ONNX inference ~20x slower — so any number you read off
+# it is meaningless. The dev profile in Cargo.toml already pushes dependencies
+# to -O3; these aliases just remove the need to remember a flag.
+[alias]
+b = "build"
+r = "run"
+t = "test"

@@ -236,6 +236,18 @@ pub fn normalise_region(
     image_h: u32,
     opts: &PipelineOptions,
 ) -> Result<Extracted, Error> {
+    normalise_region_at(region, image_w, image_h, 0.0, 0.0, opts)
+}
+
+/// [`normalise_region`] with an explicit crop origin.
+fn normalise_region_at(
+    region: &Region,
+    image_w: u32,
+    image_h: u32,
+    offset_x: f32,
+    offset_y: f32,
+    opts: &PipelineOptions,
+) -> Result<Extracted, Error> {
     if region.points.len() < 3 {
         return Err(Error::ContourTooSmall(region.points.len()));
     }
@@ -286,8 +298,8 @@ pub fn normalise_region(
     let transform = Transform {
         scale: radius_px / shorter,
         offset: Complex::new(
-            centroid.re / image_w.max(1) as f64,
-            centroid.im / image_h.max(1) as f64,
+            (centroid.re + offset_x as f64) / image_w.max(1) as f64,
+            (centroid.im + offset_y as f64) / image_h.max(1) as f64,
         ),
     };
 
@@ -301,9 +313,25 @@ pub fn normalise_region(
 
 /// Extract the longest outer border from a binary mask and normalise it.
 pub fn extract_contour(mask: &GrayImage, opts: &PipelineOptions) -> Result<Extracted, Error> {
+    extract_contour_in(mask, mask.width(), mask.height(), 0.0, 0.0, opts)
+}
+
+/// Like [`extract_contour`], but for a mask cropped out of a larger image.
+///
+/// `image_w`/`image_h` are the full canvas, `offset_x`/`offset_y` the crop's
+/// top-left corner inside it. Passed through to the transform so the result
+/// reports the same placement it would have had without the crop.
+pub fn extract_contour_in(
+    mask: &GrayImage,
+    image_w: u32,
+    image_h: u32,
+    offset_x: f32,
+    offset_y: f32,
+    opts: &PipelineOptions,
+) -> Result<Extracted, Error> {
     let regions = outer_borders(mask);
     let region = regions.first().ok_or(Error::NoForeground)?;
-    normalise_region(region, mask.width(), mask.height(), opts)
+    normalise_region_at(region, image_w, image_h, offset_x, offset_y, opts)
 }
 
 /// Add a 1px background border so edge-touching subjects produce a closed

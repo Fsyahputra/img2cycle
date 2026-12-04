@@ -191,7 +191,7 @@ connected component. Face knowledge lives entirely in `img2cycle-segment`.
 Render an animated GIF + phase contact sheet for every sample shape:
 
 ```sh
-cargo build --release -p img2cycle-cli
+cargo build -p img2cycle-cli
 uv run examples/render.py                 # star, heart, spiral, eight, letter
 uv run examples/render.py --shape spiral   # one shape
 uv run examples/render.py --size 720 --frames 144 --points 2048
@@ -239,6 +239,11 @@ uv pip install --python .venv/bin/python numpy opencv-python-headless rich
 Keys: `space` capture · `q` quit · `p` pause · `c` circles · `r` restart ·
 `+`/`-` speed · `[`/`]` zoom.
 
+Zoom applies to the epicycle pane as well as the camera preview. Face parts are
+tiny relative to the whole frame (an eye is ~3% of the image), so at 1x they are
+only a few braille dots; press `]` to zoom in and each part's own chain and pen
+become legible. `--zoom 2` sets the starting magnification.
+
 Detail notes: the preview sharpens + applies CLAHE before downscaling, then
 dithers with an 8×8 Bayer matrix so thin structures survive as texture. The
 right pane samples the reconstructed path at ~1.6 samples per braille dot, so
@@ -258,9 +263,69 @@ bundled.
 ## Develop
 
 ```sh
+cargo build -p img2cycle-cli     # the profile you want; see below
 cargo test --workspace
 cargo clippy --workspace --all-targets
 ```
+
+### Build profiles
+
+There are two, and the difference matters a lot:
+
+| Command | Link/rebuild | Face inference |
+| --- | --- | --- |
+| `cargo build` | **< 1 s** after an edit | **521 ms** |
+| `cargo build --release` | ~15 s after an edit | 537 ms |
+
+`--release` turns on whole-workspace LTO with a single codegen unit. Here it is
+**2% slower** at inference than the normal profile, while making every rebuild
+15 seconds of link time. Use the default profile for everything — iterating,
+the CLI, the TUI, and benchmarking — and reserve `--release` for shipping.
+
+Dependencies (`tract-onnx`, `image`, `rustfft`) are built at `-O3` even in the
+default profile, via `[profile.dev.package."*"]` in `Cargo.toml`. A stock
+`opt-level = 0` dev build runs ONNX inference roughly 20× slower, so timings
+taken from one are meaningless.
+
+### Face-parsing cost
+
+Measured on a 512×451 portrait, `bisenet_resnet18_main`, 512×512 input,
+default build profile:
+
+| Step | Time |
+| --- | --- |
+| read model bytes (50 MiB) | ~8 ms |
+| parse + optimise ONNX (cold start) | ~86 ms |
+| inference, warm | ~490 ms |
+| segmentation → 12 epicycles | ~15 ms |
+| **end to end** | **~640 ms** |
+
+Two things matter far more than the model itself:
+
+1. **The model has three outputs, two of which are training-only auxiliary
+   heads.** Every consumer ignores them, but tract computes them anyway. Run
+   `tools/prune_face_model.py` to strip them: 188 → 156 nodes, and inference
+   drops from 640 ms to 490 ms with a byte-identical class map.
+2. **`reconstruction_error` used to resample the whole Fourier series at every
+   contour point** — O(n_points × n_terms), over a million complex
+   exponentials per contour. For 12 face parts that was ~600 ms, more than the
+   model. It is now an O(n_terms) round-off bound, and the whole
+   mask → epicycle stage takes 15 ms instead of ~790 ms.
+
+Reducing the input side does **not** work as a shortcut: BiSeNet is
+convolutional, so 128 px runs 12× faster, but the class map collapses — 40% of
+the face is labelled "cloth" and brows/lips stop existing as separate classes.
+384 px already loses eyebrows and lips. 512 px is the floor for usable part
+segmentation.
+
+Multithreading (`tract-linalg/multithread-mm`) was measured and is **slower**
+here — 887 ms vs 640 ms — because the matrices are small enough that rayon
+dispatch overhead dominates.
+
+> **Measuring on a laptop:** the CPU governor may be `powersave`, which lets
+> the clock fall to ~400 MHz and inflates every number by up to 10×. Check
+> with `cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor` before
+> trusting a benchmark, and compare ratios rather than absolute milliseconds.
 
 Golden tests cover: a disc → a single `±1` term with amplitude ≈ 1, a square
 → accurate closed reconstruction, largest-object selection, transparent

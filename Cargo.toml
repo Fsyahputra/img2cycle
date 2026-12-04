@@ -8,7 +8,32 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/Fsyahputra/img2cycle"
 
+# --- Build profiles -------------------------------------------------------
+#
+# There are only two profiles on purpose. Having a third "fast" profile meant
+# a separate target/<profile> cache, and its first build took ~5 minutes of
+# -O3 dependency compilation just for the privilege of a quicker rebuild.
+#
+# `cargo build` (this profile). No LTO, incremental on, many codegen units:
+# touching a source file re-links in well under a second. Dependencies are
+# built at -O3 once, which is what makes the resulting binary usable for
+# timing at all — a plain `opt-level = 0` dev build runs inference ~20x
+# slower, so any benchmark taken from it is meaningless.
+#
+# Use this for everything: iterating, running the CLI, the TUI, and
+# benchmarks. It measured 521 ms for face inference vs 537 ms for
+# `--release`, i.e. LTO buys nothing here.
+[profile.dev]
+opt-level = 2               # our crates
+incremental = true         # default, stated for clarity
+codegen-units = 16
+
+[profile.dev.package."*"]
+opt-level = 3              # tract-onnx, image, rustfft: the hot code
+
+# Shipping only. Whole-workspace LTO and a single codegen unit cost minutes
+# of link time per build, so never use this while working.
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = true
 codegen-units = 1
