@@ -36,6 +36,15 @@ struct Args {
     #[arg(long)]
     mask: Option<PathBuf>,
 
+    /// Use a learned ONNX saliency model instead of Otsu. The model file is
+    /// loaded at runtime and never baked into the binary.
+    #[arg(long, value_name = "MODEL.onnx")]
+    segment_model: Option<PathBuf>,
+
+    /// Saliency threshold for `--segment-model` (0..1).
+    #[arg(long, default_value_t = 0.5)]
+    segment_threshold: f32,
+
     /// Pretty-print the JSON output.
     #[arg(long)]
     pretty: bool,
@@ -62,11 +71,26 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         threshold: args.threshold,
     };
 
-    let mut set = img2cycle_core::run_pipeline(&bytes, &opts)?;
+    // Segmentation: Otsu by default, or a runtime-loaded ONNX model.
+    let mask = match &args.segment_model {
+        Some(model_path) => {
+            let seg = img2cycle_segment::Segmenter::from_path(model_path)?;
+            let img = image::load_from_memory(&bytes)?;
+            Some(seg.mask(&img, args.segment_threshold)?)
+        }
+        None => None,
+    };
+
+    let mut set = match &mask {
+        Some(m) => img2cycle_core::run_pipeline_from_mask(m, &opts)?,
+        None => img2cycle_core::run_pipeline(&bytes, &opts)?,
+    };
 
     if let Some(path) = &args.mask {
-        let mask = img2cycle_core::segment_mask(&bytes, &opts)?;
-        mask.save(path)?;
+        match &mask {
+            Some(m) => m.save(path)?,
+            None => img2cycle_core::segment_mask(&bytes, &opts)?.save(path)?,
+        }
     }
 
     if let Some(k) = args.top {

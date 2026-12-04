@@ -17,6 +17,7 @@ image bytes ──▶ segment largest foreground (Otsu + connected components)
 | --- | --- |
 | `img2cycle-core` | The library: segmentation, contour extraction, FFT/epicycle model. No CLI, no styling. |
 | `img2cycle-cli`  | Thin binary: image → JSON. |
+| `img2cycle-segment` | Optional ONNX saliency segmenter (u2netp). Loaded at runtime, never bundled. |
 
 ## Reconstruction contract
 
@@ -82,6 +83,9 @@ img2cycle input.png -o out.json --points 1024 --eps 0.0 \
 | `--eps E` | Douglas–Peucker tolerance as a fraction of the bounding-box diagonal (`0` = off). |
 | `--threshold T` | Explicit binarisation threshold `0-255`; Otsu when omitted. |
 | `--top K` | Keep only the K largest terms per contour (styling-level truncation). |
+| `--segment-model M` | Use an ONNX saliency model (e.g. `u2netp.onnx`) instead of Otsu. |
+| `--segment-threshold T` | Saliency threshold for the model (default 0.5). |
+| `--mask P` | Write the segmentation mask (what was treated as the subject). |
 | `--pretty` / `--stats` | Pretty JSON / timing summary on stderr. |
 
 ## Library usage
@@ -103,13 +107,30 @@ let set = img2cycle_core::run_pipeline_from_mask(&mask, &options)?;
 
 ## Segmentation notes
 
-- **Otsu + largest connected component** by default (pure Rust).
-- Both threshold polarities are evaluated; the candidate that touches fewer
-  image borders wins, so both dark-on-light and light-on-dark subjects work.
-- Transparent pixels are composited over white before analysis.
-- The mask is padded by 1px so subjects touching the image edge still get a
-  closed contour.
-- A uniform image reports `NoForeground`.
+Two modes:
+
+**1. Otsu (default, pure Rust, no model)** — fastest, good for clean/contrasty
+images. Both threshold polarities are evaluated; the candidate that touches
+fewer image borders wins, so both dark-on-light and light-on-dark subjects
+work. Transparent pixels are composited over white. The mask is padded by 1px
+so subjects touching the edge still get a closed contour. A uniform image
+reports `NoForeground`.
+
+**2. ONNX saliency model (for real photos)** — `img2cycle-segment` runs a
+U²-Net model and is kept in a **separate crate** so the core stays tiny and
+wasm-friendly. The model is loaded at runtime, never baked into the binary:
+
+```sh
+# fetch u2netp once (4.6 MB), then use it
+curl -L -o u2netp.onnx \
+  https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx
+
+img2cycle photo.jpg --segment-model u2netp.onnx --mask mask.png
+```
+
+The model file can also be fetched at runtime in a browser deployment
+(`/models/u2netp.onnx`), which keeps the Worker/Pages bundle small (Workers:
+64 MiB uncompressed total; Pages: 25 MiB per file).
 
 ## Visual examples
 

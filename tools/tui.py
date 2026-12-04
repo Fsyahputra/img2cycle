@@ -451,6 +451,13 @@ def capture_and_analyze(
             cmd += ["--top", str(opts.top)]
         if opts.threshold is not None:
             cmd += ["--threshold", str(opts.threshold)]
+        if opts.segment_model:
+            cmd += [
+                "--segment-model",
+                str(opts.segment_model),
+                "--segment-threshold",
+                str(opts.segment_threshold),
+            ]
 
         start = time.perf_counter()
         try:
@@ -702,6 +709,10 @@ def parse_args() -> argparse.Namespace:
                    help="square resolution handed to the core (more = more detail)")
     p.add_argument("--capture-timeout", type=float, default=15.0,
                    help="seconds to wait for a fresh camera frame before capture")
+    p.add_argument("--segment-model", default=None,
+                   help="ONNX saliency model (e.g. u2netp.onnx); Otsu when omitted")
+    p.add_argument("--segment-threshold", type=float, default=0.5,
+                   help="saliency threshold for --segment-model (0..1)")
     p.add_argument("--auto-every", type=float, default=0.0,
                    help="re-run the pipeline every N seconds automatically (0 = off)")
     p.add_argument("--fps", type=float, default=20.0, help="screen refresh rate")
