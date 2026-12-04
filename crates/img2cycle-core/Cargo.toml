@@ -1,0 +1,19 @@
+[package]
+name = "img2cycle-core"
+description = "Turn an image contour into a complex Fourier (epicycle) representation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+image = "0.25"
+imageproc = { version = "0.27", default-features = false }
+rustfft = "6"
+serde = { version = "1", features = ["derive"] }
+
+[features]
+default = []
+
+[dev-dependencies]
+serde_json = "1"
