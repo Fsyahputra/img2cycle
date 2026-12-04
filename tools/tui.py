@@ -214,10 +214,15 @@ def render_camera(frame: np.ndarray, cols: int, rows: int, zoom: float = 1.0) ->
 
 
 class EpicycleView:
-    """Pre-computed screen-space geometry for one `Epicycle` payload."""
+    """Screen-space geometry for one epicycle payload.
+
+    Honours the core's `transform` so multi-part results (face parts) land in
+    the right place instead of stacking in the middle of the viewport.
+    """
 
     def __init__(self, epi: dict, cols: int, rows: int) -> None:
         self.epi = epi
+        self.label = epi.get("label") or "body"
         self.center = (float(epi["center"]["re"]), float(epi["center"]["im"]))
         self.terms = [
             (int(t["freq"]), float(t["amp"]), float(t["phase"])) for t in epi["terms"]
@@ -226,25 +231,31 @@ class EpicycleView:
         self.rows = rows
         self.px_w = cols * 2
         self.px_h = rows * 4
-        self.ox = self.px_w / 2.0
-        self.oy = self.px_h / 2.0
-        self.scale = min(self.px_w, self.px_h) * 0.46
+        self.unit = min(self.px_w, self.px_h) * 0.92
+        self.origin = (self.px_w / 2.0, self.px_h / 2.0)
 
-        # Sample the path densely enough that neighbouring samples are sub-dot:
-        # a dot is ~1px, so one sample per dot of circumference preserves every
-        # wiggle the canvas can physically show.
-        circumference = 2.0 * np.pi * min(self.px_w, self.px_h) * 0.46
-        self.path_n = int(max(720, min(6000, circumference * 1.6)))
+        tf = epi.get("transform") or {}
+        self.scale = float(tf.get("scale", 0.5))
+        off = tf.get("offset") or {}
+        self.offset = (float(off.get("re", 0.5)), float(off.get("im", 0.5)))
+
+        # Sample densely enough that neighbouring samples are sub-dot.
+        circumference = 2.0 * np.pi * self.scale * self.unit
+        self.path_n = int(max(360, min(6000, circumference * 1.6)))
         self.path = np.array(
             [self.to_screen(self.sample(i / self.path_n)) for i in range(self.path_n)],
             dtype=np.int32,
         )
 
     def to_screen(self, z: tuple[float, float]) -> tuple[int, int]:
-        # Screen y grows downward, the canonical plane's imaginary axis grows up.
+        """screen = origin + (z * scale + offset - 0.5) * unit, per the contract."""
+        ox, oy = self.origin
+        nx = z[0] * self.scale + self.offset[0]
+        ny = z[1] * self.scale + self.offset[1]
+        # Image space grows downward, which braille rows also do.
         return (
-            int(round(self.ox + z[0] * self.scale)),
-            int(round(self.oy - z[1] * self.scale)),
+            int(round(ox + (nx - 0.5) * self.unit)),
+            int(round(oy + (ny - 0.5) * self.unit)),
         )
 
     def sample(self, t: float) -> tuple[float, float]:
@@ -263,38 +274,65 @@ class EpicycleView:
         out = []
         for freq, amp, phase in self.terms:
             a = tau * freq * t + phase
-            sx = self.ox + cx * self.scale
-            sy = self.oy - cy * self.scale
-            out.append((sx, sy, amp * self.scale))
+            sx, sy = self.to_screen((cx, cy))
+            out.append((sx, sy, amp * self.scale * self.unit))
             cx += amp * np.cos(a)
             cy += amp * np.sin(a)
         return out
 
     def render(self, t: float, show_circles: bool, max_circles: int = 10) -> list[str]:
         c = Braille(self.cols, self.rows)
-
-        # Full reconstructed figure, drawn as a sparse ghost.
         for i in range(0, self.path_n, 3):
             x, y = self.path[i]
             c.pixel(int(x), int(y))
-
         if show_circles:
             for sx, sy, r in self.chain(t)[:max_circles]:
                 c.ring(sx, sy, r, samples=128, stride=2)
-
-        # Trail drawn so far, dense (every sample).
         upto = int(self.path_n * (t % 1.0))
         for i in range(max(1, upto)):
             x, y = self.path[i]
             c.pixel(int(x), int(y))
-
-        # Pen: the tip of the last circle.
         px, py = self.to_screen(self.sample(t % 1.0))
         for dx in (-1, 0, 1):
             for dy in (-1, 0, 1):
                 c.pixel(px + dx, py + dy)
-
         return c.text()
+
+
+def render_multi(epicycles: list[dict], cols: int, rows: int, t: float, show_circles: bool) -> list[str]:
+    """Draw every epicycle on one shared canvas, using the core's transform."""
+    c = Braille(cols, rows)
+    if not epicycles:
+        return [""] * rows
+
+    views = [EpicycleView(e, cols, rows) for e in epicycles]
+
+    # Outline every part first, then animate the trail on top.
+    for v in views:
+        for i in range(0, v.path_n, 3):
+            x, y = v.path[i]
+            c.pixel(int(x), int(y))
+
+    if show_circles:
+        # Only the dominant part keeps its circle chain: drawing every part's
+        # circles turns the pane into noise.
+        v = views[0]
+        for sx, sy, r in v.chain(t)[:10]:
+            c.ring(sx, sy, r, samples=128, stride=2)
+
+    for v in views:
+        upto = int(v.path_n * (t % 1.0))
+        for i in range(max(1, upto)):
+            x, y = v.path[i]
+            c.pixel(int(x), int(y))
+
+    v = views[0]
+    px, py = v.to_screen(v.sample(t % 1.0))
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            c.pixel(px + dx, py + dy)
+
+    return c.text()
 
 
 # --------------------------------------------------------------------------
@@ -458,6 +496,10 @@ def capture_and_analyze(
                 "--segment-threshold",
                 str(opts.segment_threshold),
             ]
+        if opts.face_model:
+            cmd += ["--face-model", str(opts.face_model)]
+            if opts.parts_main:
+                cmd += ["--parts-main"]
 
         start = time.perf_counter()
         try:
@@ -576,7 +618,10 @@ def render_mask(mask: np.ndarray | None, cols: int, rows: int) -> list[str]:
     x0 = (w - side) // 2
     crop = mask[y0 : y0 + side, x0 : x0 + side]
     small = cv2.resize(crop, (c.px_w, c.px_h), interpolation=cv2.INTER_AREA)
-    # Object is white in the mask; ink = object.
+    # A binary mask peaks at 255; a class/label map peaks far lower (e.g. 18).
+    # Scale labels up so every part stays visible instead of turning black.
+    if small.max() <= 32:
+        small = np.where(small > 0, 255, 0).astype(np.uint8)
     c.fill_mask(small > 127)
     return c.text()
 
@@ -602,9 +647,13 @@ def build_screen(
 
     epi = data["epicycles"][0] if data and data.get("epicycles") else None
     if epi:
-        right_title = (
-            f"EPICYCLES  t={len(epi['terms'])}  err={epi['reconstruction_error']:.1e}"
+        count = len(data["epicycles"])
+        labels = ", ".join(
+            (e.get("label") or "body").split("#")[0] for e in data["epicycles"][:4]
         )
+        if count > 4:
+            labels += ", …"
+        right_title = f"EPICYCLES  n={count}  {labels}"
     else:
         right_title = "EPICYCLES"
 
@@ -681,11 +730,8 @@ def render_once(state: State, console: Console, opts: argparse.Namespace) -> Gro
     msk = render_mask(mask, max(1, widths[1] - 4), pane_rows)
 
     if data and data.get("epicycles"):
-        key = (analyzed_id, max(1, widths[2] - 4), pane_rows)
-        if state.view_key != key or state.view is None:
-            state.view = EpicycleView(data["epicycles"][0], max(1, widths[2] - 4), pane_rows)
-            state.view_key = key
-        res = state.view.render(state.t, state.show_circles)
+        cols = max(1, widths[2] - 4)
+        res = render_multi(data["epicycles"], cols, pane_rows, state.t, state.show_circles)
     else:
         msg = " running pipeline…" if busy else " no result yet"
         res = [msg] + [""] * (pane_rows - 1)
@@ -712,6 +758,10 @@ def parse_args() -> argparse.Namespace:
                    help="ONNX saliency model (e.g. u2netp.onnx); Otsu when omitted")
     p.add_argument("--segment-threshold", type=float, default=0.5,
                    help="saliency threshold for --segment-model (0..1)")
+    p.add_argument("--face-model", default=None,
+                   help="BiSeNet ONNX face parser: one epicycle per face part")
+    p.add_argument("--parts-main", action="store_true",
+                   help="only the main face parts (eyes, brows, nose, mouth, lips)")
     p.add_argument("--auto-every", type=float, default=0.0,
                    help="re-run the pipeline every N seconds automatically (0 = off)")
     p.add_argument("--fps", type=float, default=20.0, help="screen refresh rate")

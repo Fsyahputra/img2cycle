@@ -27,11 +27,14 @@
 
 pub mod epicycle;
 pub mod error;
+pub mod internals;
 pub mod line;
 pub mod model;
 
 pub use error::{Error, PipelineOptions};
-pub use model::{Complex, Epicycle, EpicycleSet, Stats, Term};
+pub use model::{
+    Complex, Epicycle, EpicycleSet, LabeledMask, Region, Stats, Term, Transform,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 fn clock() -> Option<std::time::Instant> {
@@ -82,11 +85,12 @@ pub fn run_pipeline(bytes: &[u8], opts: &PipelineOptions) -> Result<EpicycleSet,
     let contour_ms = millis_since(t);
 
     let t = clock();
-    let epicycle = epicycle::analyze(&extracted.points, extracted.path_length);
+    let mut epicycle = epicycle::analyze(&extracted.points, extracted.path_length);
+    epicycle.transform = extracted.transform;
     let fft_ms = millis_since(t);
 
     Ok(EpicycleSet {
-        version: 1,
+        version: 2,
         epicycles: vec![epicycle],
         stats: Stats {
             decode_ms,
@@ -112,11 +116,12 @@ pub fn run_pipeline_from_mask(
     let contour_ms = millis_since(t);
 
     let t = clock();
-    let epicycle = epicycle::analyze(&extracted.points, extracted.path_length);
+    let mut epicycle = epicycle::analyze(&extracted.points, extracted.path_length);
+    epicycle.transform = extracted.transform;
     let fft_ms = millis_since(t);
 
     Ok(EpicycleSet {
-        version: 1,
+        version: 2,
         epicycles: vec![epicycle],
         stats: Stats {
             decode_ms: None,
@@ -140,6 +145,38 @@ pub fn segment_mask(
     line::segment_largest_foreground(&gray, opts.threshold)
 }
 
+/// Run the pipeline on a labelled mask, producing one epicycle per connected
+/// component of each class group.
+///
+/// `groups` maps a display label to the class indices that make it up, e.g.
+/// `("eyes", vec![4, 5])`. This is how face parts become separate epicycles
+/// without the core knowing anything about faces.
+pub fn run_pipeline_from_labeled_mask(
+    labeled: &LabeledMask,
+    groups: &[(&str, Vec<u8>)],
+    opts: &PipelineOptions,
+) -> Result<EpicycleSet, Error> {
+    let total = clock();
+    let t = clock();
+    let epicycles = internals::epicycles_from_labeled(labeled, groups, opts);
+    if epicycles.is_empty() {
+        return Err(Error::NoForeground);
+    }
+    let contour_ms = millis_since(t);
+
+    Ok(EpicycleSet {
+        version: 2,
+        epicycles,
+        stats: Stats {
+            decode_ms: None,
+            segment_ms: None,
+            contour_ms,
+            fft_ms: None,
+            total_ms: millis_since(total),
+        },
+    })
+}
+
 /// Convenience wrapper that decodes bytes and runs the contour + FFT stages on
 /// the grayscale image as-is (no segmentation).
 pub fn run_pipeline_from_gray(
@@ -153,11 +190,12 @@ pub fn run_pipeline_from_gray(
     let contour_ms = millis_since(t);
 
     let t = clock();
-    let epicycle = epicycle::analyze(&extracted.points, extracted.path_length);
+    let mut epicycle = epicycle::analyze(&extracted.points, extracted.path_length);
+    epicycle.transform = extracted.transform;
     let fft_ms = millis_since(t);
 
     Ok(EpicycleSet {
-        version: 1,
+        version: 2,
         epicycles: vec![epicycle],
         stats: Stats {
             decode_ms: None,
@@ -316,7 +354,7 @@ mod tests {
         let img = disc_image(64, 32.0, 32.0, 20.0);
         let set = run_pipeline(&png_bytes(&img), &default_opts()).unwrap();
         let json = serde_json::to_value(&set).unwrap();
-        assert_eq!(json["version"], 1);
+        assert_eq!(json["version"], 2);
         assert!(json["epicycles"].is_array());
         let epi = &json["epicycles"][0];
         assert!(epi["center"]["re"].is_number());
@@ -326,5 +364,97 @@ mod tests {
         assert!(epi["terms"][0]["amp"].is_number());
         assert!(epi["terms"][0]["phase"].is_number());
         assert!(epi.get("path").is_none(), "path must never be serialised");
+    }
+
+    #[test]
+    fn single_object_mode_keeps_the_centred_transform() {
+        let img = disc_image(128, 64.0, 64.0, 40.0);
+        let set = run_pipeline(&png_bytes(&img), &default_opts()).unwrap();
+        let transform = set.epicycles[0].transform;
+        // A centred subject must stay centred, so old consumers keep working.
+        assert!((transform.offset.re - 0.5).abs() < 0.02, "{:?}", transform);
+        assert!((transform.offset.im - 0.5).abs() < 0.02, "{:?}", transform);
+        assert!(transform.scale > 0.2 && transform.scale < 0.5);
+    }
+
+    #[test]
+    fn labeled_mask_places_parts_where_they_belong() {
+        use crate::model::{LabeledMask, Transform};
+        use crate::internals::to_image_space;
+
+        // 100x100 image, two labels: class 1 top-left, class 2 bottom-right.
+        let (w, h) = (100u32, 100u32);
+        let mut labels = vec![0u8; (w * h) as usize];
+        for y in 15..35 {
+            for x in 15..35 {
+                labels[(y * w + x) as usize] = 1;
+            }
+        }
+        for y in 65..85 {
+            for x in 65..85 {
+                labels[(y * w + x) as usize] = 2;
+            }
+        }
+        let labeled = LabeledMask::new(
+            w,
+            h,
+            labels,
+            vec!["top".into(), "bottom".into()],
+        );
+        let groups: Vec<(&str, Vec<u8>)> = vec![("top", vec![1]), ("bottom", vec![2])];
+        let set = run_pipeline_from_labeled_mask(&labeled, &groups, &default_opts()).unwrap();
+
+        assert_eq!(set.version, 2);
+        assert_eq!(set.epicycles.len(), 2);
+
+        let find = |name: &str| {
+            set.epicycles
+                .iter()
+                .find(|e| e.label.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        let top = find("top");
+        let bottom = find("bottom");
+
+        // Centroid of the top-left square is (24.5, 24.5) -> (0.245, 0.245).
+        assert!((top.transform.offset.re - 0.245).abs() < 0.02, "{:?}", top.transform);
+        assert!((top.transform.offset.im - 0.245).abs() < 0.02, "{:?}", top.transform);
+        assert!((bottom.transform.offset.re - 0.745).abs() < 0.02, "{:?}", bottom.transform);
+        assert!((bottom.transform.offset.im - 0.745).abs() < 0.02, "{:?}", bottom.transform);
+
+        // The scale must map the canonical unit circle back onto the square.
+        let corner = to_image_space(
+            Complex::new(1.0, 0.0),
+            &Transform { scale: top.transform.scale, offset: top.transform.offset },
+        );
+        assert!(corner.re > top.transform.offset.re);
+
+        // Areas are equal, ~400/10000 = 4%.
+        assert!((top.area - 0.04).abs() < 0.01, "area={}", top.area);
+    }
+
+    #[test]
+    fn tiny_components_are_dropped_per_group() {
+        use crate::model::LabeledMask;
+
+        // One big blob plus a stray 3x3 speck of the same class.
+        let (w, h) = (200u32, 200u32);
+        let mut labels = vec![0u8; (w * h) as usize];
+        for y in 40..120 {
+            for x in 40..120 {
+                labels[(y * w + x) as usize] = 1;
+            }
+        }
+        for y in 0..3 {
+            for x in 0..3 {
+                labels[(y * w + x) as usize] = 1;
+            }
+        }
+        let labeled = LabeledMask::new(w, h, labels, vec!["blob".into()]);
+        let groups: Vec<(&str, Vec<u8>)> = vec![("blob", vec![1])];
+        let set = run_pipeline_from_labeled_mask(&labeled, &groups, &default_opts()).unwrap();
+
+        assert_eq!(set.epicycles.len(), 1, "the speck must not become an epicycle");
+        assert_eq!(set.epicycles[0].label.as_deref(), Some("blob"));
     }
 }

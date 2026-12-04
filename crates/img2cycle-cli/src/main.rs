@@ -45,6 +45,16 @@ struct Args {
     #[arg(long, default_value_t = 0.5)]
     segment_threshold: f32,
 
+    /// Parse a face into parts with a BiSeNet ONNX model (19 CelebAMask-HQ
+    /// classes). Loaded at runtime, never bundled.
+    #[arg(long, value_name = "FACE.onnx")]
+    face_model: Option<PathBuf>,
+
+    /// Restrict face parts to the main ones (eyes, brows, nose, mouth, lips,
+    /// face, hair). Default is every group the parser finds.
+    #[arg(long)]
+    parts_main: bool,
+
     /// Pretty-print the JSON output.
     #[arg(long)]
     pretty: bool,
@@ -70,6 +80,38 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         simplify_eps: args.eps,
         threshold: args.threshold,
     };
+
+    // Face parts take precedence: one epicycle per visible face part.
+    if let Some(face_model) = &args.face_model {
+        let parser = img2cycle_segment::face::FaceParser::from_path(face_model)?;
+        let img = image::load_from_memory(&bytes)?;
+        let labeled = parser.parse(&img)?;
+
+        let mut groups = img2cycle_segment::face::face_groups();
+        if args.parts_main {
+            groups.retain(|(name, _)| {
+                matches!(
+                    *name,
+                    "face" | "hair" | "eyes" | "brows" | "nose" | "mouth" | "lips"
+                )
+            });
+        }
+
+        let mut set =
+            img2cycle_core::run_pipeline_from_labeled_mask(&labeled, &groups, &opts)?;
+        if let Some(k) = args.top {
+            for epicycle in &mut set.epicycles {
+                epicycle.terms.truncate(k);
+            }
+        }
+        if let Some(path) = &args.mask {
+            // Dump the class map so the labels can be inspected.
+            image::GrayImage::from_raw(labeled.width, labeled.height, labeled.labels.clone())
+                .ok_or("mask buffer mismatch")?
+                .save(path)?;
+        }
+        return emit(set, &args);
+    }
 
     // Segmentation: Otsu by default, or a runtime-loaded ONNX model.
     let mask = match &args.segment_model {
@@ -99,13 +141,18 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    emit(set, &args)
+}
+
+/// Serialise the result and print the optional timing summary.
+fn emit(set: img2cycle_core::EpicycleSet, args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let json = if args.pretty {
         serde_json::to_string_pretty(&set)?
     } else {
         serde_json::to_string(&set)?
     };
 
-    match args.output {
+    match &args.output {
         Some(path) => fs::write(path, json)?,
         None => println!("{json}"),
     }

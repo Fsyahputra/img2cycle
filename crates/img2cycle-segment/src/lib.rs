@@ -9,6 +9,8 @@
 //! the bytes — from disk in a CLI, or from `fetch()` in a browser — so the
 //! deployed bundle stays small and the model can be cached separately.
 
+pub mod face;
+
 use std::path::Path;
 
 use img2cycle_core::Error;

@@ -112,6 +112,14 @@ pub struct Term {
 /// position of every individual circle with a running sum.
 #[derive(Debug, Clone, Serialize)]
 pub struct Epicycle {
+    /// What this contour represents (`"eye_l"`, `"body"`, …). `None` for the
+    /// single-object mode, where there is nothing to distinguish.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Where this contour sits in the image and how big it is. Needed as soon
+    /// as there is more than one contour: without it every part would land in
+    /// the middle of the viewport.
+    pub transform: Transform,
     /// DC component (mean of the path). With canonical normalisation this is
     /// approximately `{ 0, 0 }`, but it is kept so the formula stays generic.
     pub center: Complex,
@@ -125,6 +133,9 @@ pub struct Epicycle {
     /// Maximum absolute deviation between the original points and the
     /// reconstruction, in canonical units. Lower is better.
     pub reconstruction_error: f64,
+    /// Fraction of the image this contour covers (`0..=1`). Lets the styling
+    /// layer drop specks without knowing anything about the content.
+    pub area: f64,
 }
 
 impl Epicycle {
@@ -163,6 +174,82 @@ impl Epicycle {
         }
         out
     }
+}
+
+/// Where a contour sits in the image, in normalised image space.
+///
+/// `scale` and `offset` are both relative to the image, never to a viewport,
+/// so the styling layer only has to do:
+///
+/// ```text
+/// screen = viewport_origin + (z * scale + offset) * viewport_size
+/// ```
+///
+/// `offset` uses image conventions: `{ re: 0, im: 0 }` is the top-left corner
+/// and `{ re: 1, im: 1 }` the bottom-right.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Transform {
+    /// Radius of the canonical unit circle as a fraction of the image.
+    pub scale: f64,
+    /// Centre of the contour in normalised image space.
+    pub offset: Complex,
+}
+
+impl Transform {
+    /// Centred, unit-circle filling the middle 50% of the image. This is what
+    /// the single-object mode emits, so existing consumers keep working.
+    pub const CENTERED: Transform = Transform {
+        scale: 0.5,
+        offset: Complex { re: 0.5, im: 0.5 },
+    };
+}
+
+/// A per-pixel class map: `0` is background, `n` maps to `class_names[n - 1]`.
+///
+/// This is the neutral hand-off between a segmentation model and the core.
+/// The core does not care whether the labels came from a face parser, a
+/// saliency model or a hand-drawn mask.
+#[derive(Debug, Clone)]
+pub struct LabeledMask {
+    pub width: u32,
+    pub height: u32,
+    /// One class index per pixel, row-major, `0` = background.
+    pub labels: Vec<u8>,
+    /// Human-readable name per non-zero index.
+    pub class_names: Vec<String>,
+}
+
+impl LabeledMask {
+    pub fn new(width: u32, height: u32, labels: Vec<u8>, class_names: Vec<String>) -> Self {
+        LabeledMask {
+            width,
+            height,
+            labels,
+            class_names,
+        }
+    }
+
+    /// Name of the class at index `label` (`0` yields `None`).
+    pub fn class_name(&self, label: u8) -> Option<&str> {
+        if label == 0 {
+            None
+        } else {
+            self.class_names.get(label as usize - 1).map(|s| s.as_str())
+        }
+    }
+}
+
+/// A single connected foreground region extracted from a mask, with the
+/// geometry needed to place it back in the image.
+#[derive(Debug, Clone)]
+pub struct Region {
+    /// Points in image pixel coordinates.
+    pub points: Vec<(f64, f64)>,
+    /// Length of the contour in image pixels.
+    pub perimeter: f64,
+    /// Enclosed area in pixels², used for the `area` fraction. Contours are
+    /// pixels, so this overestimates the true edge area slightly.
+    pub area_px: f64,
 }
 
 /// Optional stage timings. Only populated on native targets; `None` inside

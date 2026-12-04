@@ -15,7 +15,7 @@ use imageproc::contrast::{otsu_level, threshold, ThresholdType};
 use imageproc::region_labelling::{connected_components, Connectivity};
 
 use crate::error::{Error, PipelineOptions};
-use crate::model::Complex;
+use crate::model::{Complex, Region, Transform};
 
 /// A contour prepared for Fourier analysis (already normalised).
 #[derive(Debug, Clone)]
@@ -25,6 +25,8 @@ pub struct Extracted {
     /// Contour length in canonical units (unit circle ≈ 2π).
     pub path_length: f64,
     pub closed: bool,
+    /// Where the contour sits in the image and how big it is.
+    pub transform: Transform,
 }
 
 /// Decode arbitrary image bytes into 8-bit luma. Transparent pixels are
@@ -173,23 +175,74 @@ fn largest_component(mask: &GrayImage) -> Option<Component> {
     })
 }
 
-/// Extract the longest outer border from a binary mask and normalise it.
-pub fn extract_contour(mask: &GrayImage, opts: &PipelineOptions) -> Result<Extracted, Error> {
-    // Pad with background so a subject that touches the image edge still gets
-    // a fully closed border (Suzuki–Abe assumes the foreground is enclosed).
+/// Points of every outer border in the mask, in image pixel coordinates.
+///
+/// Small contours are dropped: a two-pixel speck cannot produce a meaningful
+/// epicycle and only adds noise to multi-region output.
+pub fn outer_borders(mask: &GrayImage) -> Vec<Region> {
     let padded = pad_with_background(mask);
     let contours = find_contours::<u32>(&padded);
 
-    let outer = contours
+    let mut regions: Vec<Region> = contours
         .iter()
-        .filter(|c| c.border_type == BorderType::Outer && c.points.len() >= 3)
-        .max_by_key(|c| c.points.len())
-        .ok_or(Error::NoForeground)?;
+        .filter(|c| c.border_type == BorderType::Outer && c.points.len() >= 8)
+        .map(|c| {
+            let points: Vec<(f64, f64)> = c
+                .points
+                .iter()
+                .map(|p| (p.x as f64 - 1.0, p.y as f64 - 1.0))
+                .collect();
+            let mut perimeter = 0.0;
+            for i in 0..points.len() {
+                let a = points[i];
+                let b = points[(i + 1) % points.len()];
+                perimeter += ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+            }
+            Region {
+                area_px: polygon_area(&points).abs(),
+                points,
+                perimeter,
+            }
+        })
+        .collect();
+    // Most significant region first: callers that only want one take `first`.
+    regions.sort_by(|a, b| b.area_px.partial_cmp(&a.area_px).unwrap_or(std::cmp::Ordering::Equal));
+    regions
+}
 
-    let mut pts: Vec<Complex> = outer
+/// Shoelace formula.
+fn polygon_area(points: &[(f64, f64)]) -> f64 {
+    let n = points.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..n {
+        let (x1, y1) = points[i];
+        let (x2, y2) = points[(i + 1) % n];
+        sum += x1 * y2 - x2 * y1;
+    }
+    sum * 0.5
+}
+
+/// Normalise one region into the canonical unit circle and record where it
+/// came from.
+///
+/// The returned `transform` is independent of the viewport: `scale` is a
+/// fraction of the image, `offset` is in normalised image coordinates.
+pub fn normalise_region(
+    region: &Region,
+    image_w: u32,
+    image_h: u32,
+    opts: &PipelineOptions,
+) -> Result<Extracted, Error> {
+    if region.points.len() < 3 {
+        return Err(Error::ContourTooSmall(region.points.len()));
+    }
+    let mut pts: Vec<Complex> = region
         .points
         .iter()
-        .map(|p| Complex::new(p.x as f64 - 1.0, p.y as f64 - 1.0))
+        .map(|&(x, y)| Complex::new(x, y))
         .collect();
     dedup_closed(&mut pts);
 
@@ -216,21 +269,41 @@ pub fn extract_contour(mask: &GrayImage, opts: &PipelineOptions) -> Result<Extra
         .fold(Complex::ZERO, |acc, p| acc.add(*p))
         .scale(1.0 / count);
     let centered: Vec<Complex> = resampled.iter().map(|p| p.sub(centroid)).collect();
-    let scale = centered
+    let radius_px = centered
         .iter()
         .map(|p| p.abs())
         .fold(0.0_f64, f64::max);
-    if scale <= f64::EPSILON {
+    if radius_px <= f64::EPSILON {
         return Err(Error::ContourTooSmall(0));
     }
-    let normalized: Vec<Complex> = centered.iter().map(|p| p.scale(1.0 / scale)).collect();
+    let normalized: Vec<Complex> = centered.iter().map(|p| p.scale(1.0 / radius_px)).collect();
 
     let raw_length = polyline_length_closed(&resampled);
+
+    // Normalised image space: the canonical radius becomes a fraction of the
+    // shorter image side, the centroid becomes `offset`.
+    let shorter = image_w.min(image_h).max(1) as f64;
+    let transform = Transform {
+        scale: radius_px / shorter,
+        offset: Complex::new(
+            centroid.re / image_w.max(1) as f64,
+            centroid.im / image_h.max(1) as f64,
+        ),
+    };
+
     Ok(Extracted {
         points: normalized,
-        path_length: raw_length / scale,
+        path_length: raw_length / radius_px,
         closed: true,
+        transform,
     })
+}
+
+/// Extract the longest outer border from a binary mask and normalise it.
+pub fn extract_contour(mask: &GrayImage, opts: &PipelineOptions) -> Result<Extracted, Error> {
+    let regions = outer_borders(mask);
+    let region = regions.first().ok_or(Error::NoForeground)?;
+    normalise_region(region, mask.width(), mask.height(), opts)
 }
 
 /// Add a 1px background border so edge-touching subjects produce a closed

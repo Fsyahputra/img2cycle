@@ -17,7 +17,7 @@ image bytes ──▶ segment largest foreground (Otsu + connected components)
 | --- | --- |
 | `img2cycle-core` | The library: segmentation, contour extraction, FFT/epicycle model. No CLI, no styling. |
 | `img2cycle-cli`  | Thin binary: image → JSON. |
-| `img2cycle-segment` | Optional ONNX saliency segmenter (u2netp). Loaded at runtime, never bundled. |
+| `img2cycle-segment` | Optional ONNX models: saliency (u2netp) and face parsing (BiSeNet). Loaded at runtime, never bundled. |
 
 ## Reconstruction contract
 
@@ -45,22 +45,52 @@ screen_y = origin_y + z.im * scale;
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "epicycles": [
     {
+      "label": "eyes#0",
+      "transform": {
+        "scale": 0.0338,
+        "offset": { "re": 0.545, "im": 0.336 }
+      },
       "center": { "re": 0.0, "im": 0.0 },
       "terms": [
-        { "freq": -1, "amp": 0.997, "phase": -1.629 }
+        { "freq": -1, "amp": 0.62, "phase": -1.63 },
+        { "freq": 2, "amp": 0.31, "phase": 0.24 }
       ],
       "closed": true,
       "point_count": 1024,
-      "path_length": 6.476,
-      "reconstruction_error": 2.4e-15
+      "path_length": 4.71,
+      "reconstruction_error": 2.4e-15,
+      "area": 0.0014
     }
   ],
-  "stats": { "decode_ms": 12, "segment_ms": 8, "contour_ms": 4, "fft_ms": 3, "total_ms": 27 }
+  "stats": { "contour_ms": 4, "total_ms": 9 }
 }
 ```
+
+### Placing more than one contour
+
+`transform` is what makes multi-part output usable. Every epicycle also
+reports *where* it belongs, in image-normalised space:
+
+```text
+screen = viewport_origin + (z * transform.scale + transform.offset) * viewport_size
+```
+
+- `transform.scale` — the canonical unit circle as a fraction of the shorter
+  image side.
+- `transform.offset` — contour centre in `0..1` image coordinates (`0,0` is
+  top-left, `1,1` bottom-right).
+- `label` — `"eyes#0"`, `"nose"`, `"body"`, … `None` in single-object mode.
+- `area` — fraction of the image covered, so the styling layer can drop specks.
+
+In single-object mode `transform` is `{ scale: 0.5, offset: {0.5, 0.5} }`, which
+reproduces the old centred behaviour exactly.
+
+The canonical `center` is still approximately `{0,0}`: normalising each contour
+independently is what keeps `amp` easy to interpret; placement is `transform`'s
+job, not `center`'s.
 
 - `terms` is sorted by `amp` descending (largest circle first) and contains **all** terms.
 - `path_length` is in canonical units (`2π` ≈ unit circle).
@@ -86,6 +116,8 @@ img2cycle input.png -o out.json --points 1024 --eps 0.0 \
 | `--segment-model M` | Use an ONNX saliency model (e.g. `u2netp.onnx`) instead of Otsu. |
 | `--segment-threshold T` | Saliency threshold for the model (default 0.5). |
 | `--mask P` | Write the segmentation mask (what was treated as the subject). |
+| `--face-model M` | Parse a face into 19 parts with a BiSeNet ONNX model. |
+| `--parts-main` | Limit face output to the main parts. |
 | `--pretty` / `--stats` | Pretty JSON / timing summary on stderr. |
 
 ## Library usage
@@ -131,6 +163,28 @@ img2cycle photo.jpg --segment-model u2netp.onnx --mask mask.png
 The model file can also be fetched at runtime in a browser deployment
 (`/models/u2netp.onnx`), which keeps the Worker/Pages bundle small (Workers:
 64 MiB uncompressed total; Pages: 25 MiB per file).
+
+**3. Face parts (BiSeNet, 19 classes)** — splits a face into eyes, brows, nose,
+mouth, lips, skin, hair, ears, neck, cloth, glasses, hat, earrings, necklace.
+Each part becomes its own epicycle, placed by `transform`:
+
+```sh
+img2cycle portrait.jpg --face-model bisenet_resnet18.onnx --pretty
+img2cycle portrait.jpg --face-model bisenet_resnet18.onnx --parts-main --top 64
+```
+
+Both models are optional and loaded at runtime:
+
+```sh
+./tools/fetch_models.sh          # u2netp (4.6 MB) + bisenet (53 MB)
+```
+
+> `bisenet_resnet18.onnx` is ~53 MB, which exceeds the 25 MiB per-file cap on
+> Cloudflare Pages. In production serve it from R2 or a CDN and `fetch()` it.
+
+The core never sees a face: it receives a `LabeledMask` (one class index per
+pixel) plus a list of `(label, classes)` groups and returns one epicycle per
+connected component. Face knowledge lives entirely in `img2cycle-segment`.
 
 ## Visual examples
 

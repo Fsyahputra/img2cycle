@@ -6,3 +6,5 @@
 .venv
 __pycache__/
 *.pyc
+# ONNX models are fetched, never committed (bisenet is ~53 MB)
+/models/*.onnx

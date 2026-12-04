@@ -20,7 +20,7 @@
 use rustfft::num_complex::Complex64;
 use rustfft::FftPlanner;
 
-use crate::model::{Complex, Epicycle, Term};
+use crate::model::{Complex, Epicycle, Term, Transform};
 
 /// Run the DFT on a uniformly sampled, closed contour and return its
 /// epicycle representation.
@@ -72,12 +72,15 @@ pub fn analyze(points: &[Complex], path_length: f64) -> Epicycle {
     terms.sort_by(|a, b| b.amp.partial_cmp(&a.amp).unwrap_or(std::cmp::Ordering::Equal));
 
     let epicycle = Epicycle {
+        label: None,
+        transform: Transform::CENTERED,
         center,
         terms,
         closed: true,
         point_count: n,
         path_length,
         reconstruction_error: 0.0,
+        area: 0.0,
     };
 
     let error = reconstruction_error(points, &epicycle);
