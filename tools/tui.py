@@ -307,26 +307,32 @@ def render_multi(epicycles: list[dict], cols: int, rows: int, t: float, show_cir
 
     views = [EpicycleView(e, cols, rows) for e in epicycles]
 
-    # Outline every part first, then animate the trail on top.
+    # Every part is outlined in full: with several small parts a sparse outline
+    # reads as noise, and the whole point is to see where each part sits.
     for v in views:
-        for i in range(0, v.path_n, 3):
+        for i in range(v.path_n):
             x, y = v.path[i]
             c.pixel(int(x), int(y))
 
+    # The circle chain belongs to the main shape, not to whichever part happens
+    # to be biggest (that is often the neck).
+    main = next((v for v in views if v.label.split("#")[0] in ("face", "body")), views[0])
     if show_circles:
-        # Only the dominant part keeps its circle chain: drawing every part's
-        # circles turns the pane into noise.
-        v = views[0]
-        for sx, sy, r in v.chain(t)[:10]:
+        for sx, sy, r in main.chain(t)[:10]:
             c.ring(sx, sy, r, samples=128, stride=2)
 
+    # Trail: animate the pen around the main shape so the motion is legible.
+    upto = int(main.path_n * (t % 1.0))
     for v in views:
-        upto = int(v.path_n * (t % 1.0))
-        for i in range(max(1, upto)):
+        if v is main:
+            limit = max(1, upto)
+        else:
+            limit = v.path_n
+        for i in range(limit):
             x, y = v.path[i]
             c.pixel(int(x), int(y))
 
-    v = views[0]
+    v = main
     px, py = v.to_screen(v.sample(t % 1.0))
     for dx in (-1, 0, 1):
         for dy in (-1, 0, 1):
