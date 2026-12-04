@@ -260,6 +260,13 @@ For browser inference with a learned segmenter, the plan is a separate
 dynamically loaded WASM module plus an ONNX model fetched at runtime — never
 bundled.
 
+## Deploying
+
+See [`docs/deployment.md`](docs/deployment.md). The short version: AWS Lambda,
+as a **container image**, because both learned models exceed the 128 MB Workers
+isolate. The binary must be built inside an Amazon Linux 2023 image — a local
+release build links against glibc 2.43 and will not start on AL2023's 2.34.
+
 ## Develop
 
 ```sh
@@ -268,19 +275,29 @@ cargo test --workspace
 cargo clippy --workspace --all-targets
 ```
 
+### Binary size
+
+`target/debug/img2cycle` is **409 MiB** and that is fine — 277 MiB of it is
+debug info, which is what makes rebuilds take a second. `strip` brings it to
+88 MiB. The shipped `--release` binary is **20 MiB**. Never quote the debug
+size as a deployment artifact.
+
 ### Build profiles
 
 There are two, and the difference matters a lot:
 
-| Command | Link/rebuild | Face inference |
-| --- | --- | --- |
-| `cargo build` | **< 1 s** after an edit | **521 ms** |
-| `cargo build --release` | ~15 s after an edit | 537 ms |
+| Command | Link/rebuild | Face inference | Binary |
+| --- | --- | --- | --- |
+| `cargo build` | **~1 s** after an edit | **521 ms** | 409 MiB (debug info) |
+| `cargo build --release` | ~15 s after an edit | 537 ms | **20 MiB** |
 
 `--release` turns on whole-workspace LTO with a single codegen unit. Here it is
 **2% slower** at inference than the normal profile, while making every rebuild
 15 seconds of link time. Use the default profile for everything — iterating,
 the CLI, the TUI, and benchmarking — and reserve `--release` for shipping.
+
+> More hard-won detail (why `--release` is slower, why the binary is 409 MiB,
+> the CPU-governor trap when benchmarking) is in [`AGENTS.md`](AGENTS.md).
 
 Dependencies (`tract-onnx`, `image`, `rustfft`) are built at `-O3` even in the
 default profile, via `[profile.dev.package."*"]` in `Cargo.toml`. A stock

@@ -1,0 +1,174 @@
+# AGENTS.md
+
+Notes for whoever (human or agent) picks this repo up next. These are things
+that cost real time to learn the hard way — read before changing the build,
+the models, or the numbers in the README.
+
+Deeper detail lives in [`docs/deployment.md`](docs/deployment.md) (Lambda vs
+Workers, the glibc trap, cost) and the README's *Develop* section.
+
+## Build: use the default profile, not `--release`
+
+| Command | Rebuild after touching a `.rs` | Face inference |
+| --- | --- | --- |
+| `cargo build` | **~1.2 s** | **521 ms** |
+| `cargo build --release` | ~15 s | 537 ms |
+
+`--release` enables whole-workspace LTO with `codegen-units = 1`. Here that is
+**2% slower at inference** while making every rebuild 15 s of link time. It
+exists only for shipping artifacts.
+
+`[profile.dev.package."*"] opt-level = 3` in `Cargo.toml` builds dependencies
+(`tract-onnx`, `image`, `rustfft`) at `-O3` even in the default profile. Without
+it, ONNX inference runs ~20× slower and every measurement you take is garbage.
+Do not remove it.
+
+### Binary sizes (do not be alarmed)
+
+| Artifact | Size | What it is |
+| --- | --- | --- |
+| `target/debug/img2cycle` | **409 MiB** | working binary, has debug info |
+| same, after `strip` | 88 MiB | |
+| `target/release/img2cycle` | **20 MiB** | the one to ship |
+
+68% of the 409 MiB is `.debug_str` + `.debug_info` + `.debug_line` +
+`.debug_ranges` + `.debug_loc` (277 MiB total). That is the deliberate cost of
+1-second incremental builds — it is not bloat and has nothing to do with what
+gets deployed. Only ever quote the `--release` size for distribution.
+
+## Measuring: check the CPU governor first
+
+Before trusting any benchmark:
+
+```sh
+cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor
+```
+
+On this machine it is `powersave`, which lets the clock drop to **400 MHz** and
+inflates timings by up to 10×. Symptoms: the same binary alternating between
+500 ms and 9 s, with a load average near zero and temperatures ~59 °C. Compare
+**ratios**, not absolute milliseconds, unless the governor is `performance`.
+
+Also: never benchmark while `cargo build` is running. Cargo locks `target/`, and
+rustc competing for cores invalidates everything.
+
+## Model optimisation results (all measured, keep the reasons)
+
+Baseline was ~2321 ms end-to-end for a 512×451 portrait. It is now ~640 ms.
+
+1. **`reconstruction_error` was O(n_points × n_terms).** It resampled the whole
+   Fourier series at all 1024 contour points — ~1M complex exponentials per
+   part, ×12 parts ≈ 600 ms. Every coefficient is kept, so the series is
+   lossless and the residual is round-off only. It is now an O(n_terms)
+   Parseval bound: `analyze()` 54 ms → 0.7 ms, mask→epicycles 790 ms → 14 ms.
+   **Do not "restore" the brute-force version** — it returns the same number.
+   The 13 core tests assert on this value.
+
+2. **The BiSeNet export has three outputs; two are training-only heads.**
+   Every consumer ignores them, but tract computes them anyway.
+   `tools/prune_face_model.py` rewrites the graph to the single main output:
+   188 → 156 nodes, 640 ms → 490 ms, byte-identical class map. It runs
+   automatically from `tools/fetch_models.sh` when `onnx` is installed.
+
+3. **Smaller model input does not work as a shortcut.** BiSeNet is
+   convolutional, so 128 px is 12× faster — but it labels 40% of the face
+   "cloth" and brows/lips stop existing as separate classes. 384 px still loses
+   eyebrows and lips. **512 px is the floor** for usable part segmentation.
+
+4. **Multithreading is slower here.** `tract-linalg/multithread-mm` measured
+   887 ms vs 640 ms; the matrices are too small for rayon dispatch overhead to
+   pay off. Don't re-add it without re-measuring on the actual target.
+
+## Deployment: the glibc trap
+
+`target/release/img2cycle` built on Arch links against **glibc 2.43/2.44**
+(only 9 symbols: `sinh`, `cosh`, `asinf`, `acosf`, `asinhf`, … from libm).
+Amazon Linux 2023 — the Lambda runtime — has **glibc 2.34**. The binary will
+not start there.
+
+So a Lambda bundle **cannot** be built by copying the local release binary.
+Options, in order of preference:
+
+1. Build inside `public.ecr.aws/lambda/provided:al2023` (Docker) — needs the
+   docker daemon, which is not running here and needs a sudo password.
+2. `x86_64-unknown-linux-musl` — needs `musl-gcc` or `zig` as the C compiler,
+   neither is installed. No passwordless way to add them.
+3. `RUSTFLAGS="-C target-feature=+crt-static"` fails: it breaks proc-macro
+   crates ("cannot produce proc-macro ... does not support these crate types").
+
+Check with:
+
+```sh
+objdump -T target/release/img2cycle | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail -3
+```
+
+## Platform constraints
+
+- Cloudflare Workers: **128 MB memory per isolate**. Face inference peaks at
+  ~163 MiB, so the face path does not fit. The Otsu path (14 MiB) does.
+- Cloudflare Pages: **25 MiB per file**. The face model (50 MiB) cannot be
+  bundled; serve it from R2 and `fetch()` it.
+- Lambda: zip 50 MB via console / 250 MB unzipped via S3; container images up
+  to 10 GB; memory 128 MB–10 GB (2 GB gives ~1 vCPU); `/tmp` 512 MB–10 GB;
+  buffered response capped at 6 MB. Our full output is 830 KiB for all terms,
+  or 54 KiB with `--top 64`.
+- Lambda bills the INIT phase. The model parse is ~86–243 ms depending on load,
+  so keep it in a `OnceCell` outside the handler.
+
+## Code invariants
+
+- `img2cycle-core` must never depend on `tract-onnx` or know what a face is.
+  It receives a `LabeledMask` (one class index per pixel) plus `(label,
+  classes)` groups. Face knowledge lives in `img2cycle-segment`.
+- Core is pure numerics: no pixel coordinates in the output, no styling.
+  Placement is `transform`'s job; `center` stays ~`{0,0}`.
+- Core must compile for `wasm32-unknown-unknown`, and must not use threads or
+  clocks.
+- Return **all** Fourier terms. Truncation is `--top` at the CLI/styling layer.
+- Single-object mode keeps `transform = { scale: 0.5, offset: {0.5, 0.5} }` so
+  old consumers keep working. `crates/img2cycle-core/src/lib.rs` has a test
+  pinning this.
+- Render contract:
+  `screen = viewport_origin + (z * transform.scale + transform.offset) * viewport_size`
+  where `offset` is `0..1` image space with y down.
+
+## TUI gotchas
+
+- `tools/tui.py` prefers `target/debug` over `target/release`. It used to
+  prefer release, and a stale release binary silently shadowed the one under
+  development — that produced confusing "image format could not be determined"
+  errors. Keep that order.
+- The TUI is capture-based, not a stream: capture → pipeline → show. `--once`
+  renders a single frame and exits.
+- A binary mask peaks at 255, a class map peaks at 18. `render_mask` rescales
+  when `max <= 32` or the mask pane goes black.
+
+## Verification before committing
+
+```sh
+cargo test -q --workspace                       # 13 tests
+cargo clippy -q --workspace --all-targets       # expect 0 warnings
+cargo build -q --target wasm32-unknown-unknown -p img2cycle-core
+```
+
+If you touched the pipeline, also diff the JSON against the previous commit on
+a real portrait. The performance work above changed nothing in the output —
+prove you did the same:
+
+```sh
+./target/debug/img2cycle examples/out/source/portrait.jpg \
+    --face-model models/bisenet_resnet18_main.onnx -o /tmp/new.json
+```
+
+## Models
+
+Never commit `.onnx` files (`/models/*.onnx` is gitignored). Fetch and prune:
+
+```sh
+./tools/fetch_models.sh          # u2netp 4.6 MB + bisenet 50.7 MB, then prunes
+./tools/prune_face_model.py IN OUT
+```
+
+BiSeNet needs ImageNet normalisation (mean `0.485/0.456/0.406`, std
+`0.229/0.224/0.225`). Skipping it makes the model label 89% of a face "skin" —
+this was a real bug here.
