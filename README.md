@@ -111,11 +111,43 @@ let set = img2cycle_core::run_pipeline_from_mask(&mask, &options)?;
   closed contour.
 - A uniform image reports `NoForeground`.
 
+## Visual examples
+
+Render an animated GIF + phase contact sheet for every sample shape:
+
+```sh
+cargo build --release -p img2cycle-cli
+uv run examples/render.py                 # star, heart, spiral, eight, letter
+uv run examples/render.py --shape spiral   # one shape
+uv run examples/render.py --size 720 --frames 144 --points 2048
+```
+
+Each frame shows three panels — **source**, **epicycle chain**, and the
+**reconstruction** — plus the numbers the core reported. Output lands in
+`examples/out/` (`*_epicycles.gif`, `*_phases.png`, `*_frame.png`).
+
+| Shape | terms | dominant | err |
+| --- | --- | --- | --- |
+| star | 48 | f−1 amp 0.677 | 3.4e−15 |
+| heart | 48 | f−1 amp 0.745 | 3.5e−15 |
+| spiral | 48 | f−1 amp 0.350 | 3.2e−15 |
+| eight | 48 | f−1 amp 0.767 | 3.8e−15 |
+| letter | 48 | f−1 amp 0.624 | 4.2e−15 |
+
 ## TUI test bench
 
-`tools/tui.py` is a two-pane terminal bench: the left pane shows the live
-camera, the right pane animates the epicycle reconstruction from the core's
-numeric output. All maths comes from the Rust core; Python only draws.
+`tools/tui.py` is a three-pane terminal bench following a
+**capture → pipeline → result** flow (not a live stream):
+
+```
+ 1 CAPTURED          2 FOREGROUND           3 EPICYCLES
+ (frame that was     (segmentation mask —    (animated epicycle
+  sent to the core)   background removed)     reconstruction)
+```
+
+Press `space` to capture a new frame and run the whole pipeline again. The
+left pane freezes on exactly the frame the pipeline consumed, so what you see
+is what was analysed. All maths comes from the Rust core; Python only draws.
 
 ```sh
 # one-time setup
@@ -125,17 +157,18 @@ uv pip install --python .venv/bin/python numpy opencv-python-headless rich
 # run (needs target/release/img2cycle built)
 .venv/bin/python tools/tui.py
 .venv/bin/python tools/tui.py --source photo.png        # still image
-.venv/bin/python tools/tui.py --once --width 120 --height 40   # single frame
+.venv/bin/python tools/tui.py --once --width 130 --height 30   # single frame
+.venv/bin/python tools/tui.py --auto-every 5            # auto re-capture
 ```
 
-Keys: `q` quit · `space` pause · `c` toggle circles · `r` restart cycle ·
-`+`/`-` speed · `[`/`]` zoom · `a` re-analyse.
+Keys: `space` capture · `q` quit · `p` pause · `c` circles · `r` restart ·
+`+`/`-` speed · `[`/`]` zoom.
 
-Detail notes: the preview sharpen + CLAHE before downscaling, then dithers
-with an 8×8 Bayer matrix so thin structures survive as texture. The right pane
-samples the reconstructed path at ~1.6 samples per braille dot, so the drawn
-curve keeps every wiggle the canvas can show. `--analysis-size` controls the
-square resolution handed to the core (default 512).
+Detail notes: the preview sharpens + applies CLAHE before downscaling, then
+dithers with an 8×8 Bayer matrix so thin structures survive as texture. The
+right pane samples the reconstructed path at ~1.6 samples per braille dot, so
+the drawn curve keeps every wiggle the canvas can show. `--analysis-size`
+controls the square resolution handed to the core (default 512).
 
 Override the core binary location with `IMG2CYCLE_BIN=/path/to/img2cycle`.
 

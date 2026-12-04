@@ -307,14 +307,17 @@ class State:
         self.lock = threading.Lock()
         self.frame: np.ndarray | None = None
         self.data: dict | None = None
-        self.view: EpicycleView | None = None
+        self.mask: np.ndarray | None = None
+        self.captured_small: np.ndarray | None = None
+        self.captured_full: np.ndarray | None = None
         self.error: str | None = None
         self.analyze_ms: float = 0.0
         self.camera_fps: float = 0.0
         self.frame_id: int = 0
         self.analyzed_id: int = -1
         self.stop = False
-        self.reanalyze = False
+        self.busy = False
+        self.captures: int = 0
         # presentation controls (main thread only, but keep them together)
         self.t = 0.0
         self.paused = False
@@ -345,6 +348,16 @@ class State:
             self.error = message
             self.analyze_ms = elapsed_ms
 
+    def run_capture(self, opts, cli: str, workdir: Path) -> None:
+        """Kick off a capture+pipeline run on a worker thread."""
+        if self.busy:
+            return
+        threading.Thread(
+            target=capture_and_analyze,
+            args=(self, opts, cli, workdir),
+            daemon=True,
+        ).start()
+
 
 # --------------------------------------------------------------------------
 # CLI location & analysis worker
@@ -372,7 +385,7 @@ def prepare_for_core(frame: np.ndarray, size: int) -> np.ndarray:
     """Centre-crop to a square and downscale before handing to the core.
 
     `size` is the analysis resolution: bigger keeps more detail in the contour
-    but costs more in the core. 320–512 is a good trade-off for live camera.
+    but costs more in the core. 512 keeps small camera features intact.
     """
     crop = center_square(frame, 1.0)
     if crop.shape[0] == size:
@@ -381,21 +394,16 @@ def prepare_for_core(frame: np.ndarray, size: int) -> np.ndarray:
     return cv2.resize(crop, (size, size), interpolation=interp)
 
 
-def analyze(frame: np.ndarray, opts: argparse.Namespace, cli: str, tmp: Path) -> tuple[dict | None, str | None, float]:
+def run_core(image_path: Path, opts: argparse.Namespace, cli: str) -> tuple[dict | None, str | None, float]:
+    """Run the pipeline once and parse its JSON."""
     start = time.perf_counter()
-    small = prepare_for_core(frame, opts.analysis_size)
-    tmp.parent.mkdir(parents=True, exist_ok=True)
-    if not cv2.imwrite(str(tmp), small):
-        return None, "failed to write temporary frame", 0.0
-
-    cmd = [cli, str(tmp), "--points", str(opts.points)]
+    cmd = [cli, str(image_path), "--points", str(opts.points)]
     if opts.top:
         cmd += ["--top", str(opts.top)]
     if opts.threshold is not None:
         cmd += ["--threshold", str(opts.threshold)]
-
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     except FileNotFoundError:
         return None, f"core binary not found: {cli}", (time.perf_counter() - start) * 1000
     except subprocess.TimeoutExpired:
@@ -403,33 +411,76 @@ def analyze(frame: np.ndarray, opts: argparse.Namespace, cli: str, tmp: Path) ->
 
     elapsed = (time.perf_counter() - start) * 1000
     if proc.returncode != 0:
-        msg = (proc.stderr or proc.stdout).strip().splitlines()
-        return None, msg[-1] if msg else f"core exited with {proc.returncode}", elapsed
+        lines = (proc.stderr or proc.stdout).strip().splitlines()
+        return None, lines[-1] if lines else f"core exited with {proc.returncode}", elapsed
     try:
         return json.loads(proc.stdout), None, elapsed
     except json.JSONDecodeError as exc:
         return None, f"invalid core output: {exc}", elapsed
 
 
-def analysis_loop(state: State, opts: argparse.Namespace, cli: str, tmp: Path) -> None:
-    interval = 1.0 / max(0.2, opts.analysis_fps)
-    while not state.stop:
-        frame, fid = state.snapshot()
+def capture_and_analyze(
+    state: "State", opts: argparse.Namespace, cli: str, workdir: Path
+) -> None:
+    """One full capture -> pipeline -> results cycle (not a continuous loop)."""
+    if state.busy:
+        return
+    state.busy = True
+    try:
+        frame, _ = state.snapshot()
         if frame is None:
-            time.sleep(0.05)
-            continue
-        if fid == state.analyzed_id and not state.reanalyze:
-            time.sleep(0.02)
-            continue
-        state.reanalyze = False
-        data, err, ms = analyze(frame, opts, cli, tmp)
-        if data is not None:
-            state.set_data(data, ms)
-        else:
-            state.set_error(err or "unknown error", ms)
-        sleep = interval - ms / 1000.0
-        if sleep > 0:
-            time.sleep(sleep)
+            state.set_error("no camera frame yet", 0.0)
+            return
+
+        workdir.mkdir(parents=True, exist_ok=True)
+        input_png = workdir / "capture_input.png"
+        mask_png = workdir / "capture_mask.png"
+        small = prepare_for_core(frame, opts.analysis_size)
+        if not cv2.imwrite(str(input_png), small):
+            state.set_error("failed to write capture", 0.0)
+            return
+
+        # Store the exact image that was sent to the pipeline, so the camera
+        # pane can show "what was analysed" instead of a moving live feed.
+        with state.lock:
+            state.captured_small = small
+            state.captured_full = frame.copy()
+
+        cmd = [cli, str(input_png), "--points", str(opts.points), "--mask", str(mask_png)]
+        if opts.top:
+            cmd += ["--top", str(opts.top)]
+        if opts.threshold is not None:
+            cmd += ["--threshold", str(opts.threshold)]
+
+        start = time.perf_counter()
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        except FileNotFoundError:
+            state.set_error(f"core binary not found: {cli}", 0.0)
+            return
+        except subprocess.TimeoutExpired:
+            state.set_error("core timed out", 0.0)
+            return
+        elapsed = (time.perf_counter() - start) * 1000
+
+        if proc.returncode != 0:
+            lines = (proc.stderr or proc.stdout).strip().splitlines()
+            state.set_error(lines[-1] if lines else f"core exited with {proc.returncode}", elapsed)
+            return
+
+        mask = cv2.imread(str(mask_png), cv2.IMREAD_GRAYSCALE)
+        data = json.loads(proc.stdout)
+        with state.lock:
+            state.data = data
+            state.mask = mask
+            state.error = None
+            state.analyze_ms = elapsed
+            state.frame_id += 1
+            state.analyzed_id = state.frame_id
+        state.t = 0.0
+        state.paused = False
+    finally:
+        state.busy = False
 
 
 def camera_loop(state: State, source: str) -> None:
@@ -508,37 +559,51 @@ class KeyReader:
 # --------------------------------------------------------------------------
 
 
+def render_mask(mask: np.ndarray | None, cols: int, rows: int) -> list[str]:
+    c = Braille(cols, rows)
+    if mask is None:
+        return [" no mask yet"] + [""] * (rows - 1)
+    h, w = mask.shape[:2]
+    side = min(h, w)
+    y0 = (h - side) // 2
+    x0 = (w - side) // 2
+    crop = mask[y0 : y0 + side, x0 : x0 + side]
+    small = cv2.resize(crop, (c.px_w, c.px_h), interpolation=cv2.INTER_AREA)
+    # Object is white in the mask; ink = object.
+    c.fill_mask(small > 127)
+    return c.text()
+
+
 def build_screen(
     state: State,
     console_w: int,
     console_h: int,
     camera_lines: list[str],
+    mask_lines: list[str],
     result_lines: list[str],
 ) -> Group:
     status_h = 3
     pane_h = max(4, console_h - status_h)
-    left_w = max(20, console_w // 2)
-    right_w = max(20, console_w - left_w)
+    third = max(16, console_w // 3)
+    widths = (third, third, max(10, console_w - third * 2))
 
     with state.lock:
         data = state.data
         err = state.error
         analyze_ms = state.analyze_ms
-        fps = state.camera_fps
+        captures = state.captures
 
     epi = data["epicycles"][0] if data and data.get("epicycles") else None
     if epi:
-        dom = epi["terms"][0] if epi["terms"] else {"freq": 0, "amp": 0.0}
         right_title = (
-            f"EPICYCLES  terms={len(epi['terms'])}  err={epi['reconstruction_error']:.1e}  "
-            f"len={epi['path_length']:.2f}"
+            f"EPICYCLES  t={len(epi['terms'])}  err={epi['reconstruction_error']:.1e}"
         )
     else:
         right_title = "EPICYCLES"
 
     table = Table.grid(expand=False, padding=0)
-    table.add_column(width=left_w)
-    table.add_column(width=right_w)
+    for w in widths:
+        table.add_column(width=w)
 
     def pane(lines: list[str], title: str, width: int) -> Panel:
         body = Text("\n".join(lines), no_wrap=True, overflow="crop")
@@ -554,12 +619,14 @@ def build_screen(
         )
 
     table.add_row(
-        pane(camera_lines, f"CAMERA  {fps:4.1f} fps", left_w),
-        pane(result_lines, right_title, right_w),
+        pane(camera_lines, "1  CAPTURED", widths[0]),
+        pane(mask_lines, "2  FOREGROUND", widths[1]),
+        pane(result_lines, right_title, widths[2]),
     )
 
     if err:
-        status = Text(f" ⚠ {err}", style="red", no_wrap=True, overflow="crop")
+        status = Text(f" ⚠ {err}   [space] capture  [q]uit", style="red",
+                      no_wrap=True, overflow="crop")
     elif epi:
         dom = epi["terms"][0] if epi["terms"] else {"freq": 0, "amp": 0.0}
         paused = "PAUSED " if state.paused else ""
@@ -567,17 +634,18 @@ def build_screen(
         left = (
             f" {paused}t={state.t % 1.0:.3f}  {state.speed * 6:.1f}x  "
             f"f{dom['freq']:+d} a={dom['amp']:.2f}  "
-            f"{analyze_ms:4.0f}ms  circ={circles}  z{state.zoom:.2f}x"
+            f"pipe={analyze_ms:4.0f}ms  circ={circles}  z{state.zoom:.2f}x"
         )
-        keys = " [q]uit [c]ircles [sp]pause [+/-]speed [[/]]zoom [r]estart"
+        keys = "  [space]capture [q]uit [c]ircles [r]restart [+/-]speed [[/]]zoom"
         status = Text(left, style="grey70", no_wrap=True, overflow="crop")
         if console_w > len(left) + len(keys) + 6:
             status.append(keys, style="grey37")
     else:
-        status = Text(" waiting for the core…  [q]uit", style="grey70", no_wrap=True, overflow="crop")
+        status = Text(" press [space] to capture a frame and run the pipeline", style="grey70",
+                      no_wrap=True, overflow="crop")
 
     hint = Text(
-        " img2cycle · core: Rust · view: Python",
+        " img2cycle · capture -> pipeline -> epicycles · core: Rust",
         style="grey37",
         no_wrap=True,
         overflow="crop",
@@ -589,27 +657,33 @@ def render_once(state: State, console: Console, opts: argparse.Namespace) -> Gro
     width = console.width
     height = console.height
     pane_h = max(4, height - 3)
-    left_w = max(20, width // 2)
-    # panel padding is (0,1) => 2 columns of horizontal padding + 2 border cols
-    camera_cols = max(1, left_w - 4)
-    right_cols = max(1, width - left_w - 4)
+    third = max(16, width // 3)
+    widths = (third, third, max(10, width - third * 2))
     pane_rows = max(1, pane_h - 2)
 
-    frame, _ = state.snapshot()
     with state.lock:
         data = state.data
+        mask = state.mask
+        captured = state.captured_small
         analyzed_id = state.analyzed_id
+        busy = state.busy
 
-    cam = render_camera(frame, camera_cols, pane_rows, zoom=state.zoom)
+    # The left pane shows the captured frame (frozen), not the live feed, so it
+    # matches exactly what the pipeline consumed.
+    source = captured if captured is not None else state.snapshot()[0]
+    cam = render_camera(source, max(1, widths[0] - 4), pane_rows, zoom=state.zoom)
+    msk = render_mask(mask, max(1, widths[1] - 4), pane_rows)
+
     if data and data.get("epicycles"):
-        key = (analyzed_id, right_cols, pane_rows)
+        key = (analyzed_id, max(1, widths[2] - 4), pane_rows)
         if state.view_key != key or state.view is None:
-            state.view = EpicycleView(data["epicycles"][0], right_cols, pane_rows)
+            state.view = EpicycleView(data["epicycles"][0], max(1, widths[2] - 4), pane_rows)
             state.view_key = key
         res = state.view.render(state.t, state.show_circles)
     else:
-        res = [" no epicycle data"] + [""] * (pane_rows - 1)
-    return build_screen(state, width, height, cam, res)
+        msg = " running pipeline…" if busy else " no result yet"
+        res = [msg] + [""] * (pane_rows - 1)
+    return build_screen(state, width, height, cam, msk, res)
 
 
 # --------------------------------------------------------------------------
@@ -624,13 +698,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--points", type=int, default=512, help="FFT samples for the core")
     p.add_argument("--top", type=int, default=64, help="keep only K terms (core --top)")
     p.add_argument("--threshold", type=int, default=None, help="explicit threshold 0-255")
-    p.add_argument(
-        "--analysis-size",
-        type=int,
-        default=512,
-        help="square resolution sent to the core (more = more detail)",
-    )
-    p.add_argument("--analysis-fps", type=float, default=2.0, help="core runs per second")
+    p.add_argument("--analysis-size", type=int, default=512,
+                   help="square resolution handed to the core (more = more detail)")
+    p.add_argument("--capture-timeout", type=float, default=15.0,
+                   help="seconds to wait for a fresh camera frame before capture")
+    p.add_argument("--auto-every", type=float, default=0.0,
+                   help="re-run the pipeline every N seconds automatically (0 = off)")
     p.add_argument("--fps", type=float, default=20.0, help="screen refresh rate")
     p.add_argument("--once", action="store_true", help="render a single frame and exit")
     p.add_argument("--width", type=int, default=None, help="force console width")
@@ -641,29 +714,31 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     opts = parse_args()
     cli = find_cli()
-    tmp = Path(tempfile.gettempdir()) / "opencode" / "img2cycle" / "tui_frame.png"
+    workdir = Path(tempfile.gettempdir()) / "opencode" / "img2cycle"
 
     console = Console(width=opts.width, height=opts.height, force_terminal=not opts.once)
     state = State()
 
     source = opts.source or "camera"
     threading.Thread(target=camera_loop, args=(state, source), daemon=True).start()
-    threading.Thread(target=analysis_loop, args=(state, opts, cli, tmp), daemon=True).start()
 
-    # Give the first analysis a chance to land before drawing.
-    deadline = time.time() + 15
+    # Wait for a first frame, then run the pipeline once explicitly. This is a
+    # capture-based flow, not a continuous stream.
+    deadline = time.time() + opts.capture_timeout
     while time.time() < deadline:
-        with state.lock:
-            if state.data is not None or state.error is not None:
-                break
+        if state.snapshot()[0] is not None:
+            break
         time.sleep(0.05)
+
+    capture_and_analyze(state, opts, cli, workdir)
 
     if opts.once:
         state.stop = True
-        screen = render_once(state, console, opts)
-        console.print(screen)
+        console.print(render_once(state, console, opts))
         return 0
+
     frame_dt = 1.0 / max(1.0, opts.fps)
+    last_auto = time.perf_counter()
     with KeyReader() as keys:
         with Live(
             render_once(state, console, opts),
@@ -678,13 +753,14 @@ def main() -> int:
                 if key in ("q", "\x1b", "\x03"):
                     break
                 if key == " ":
-                    state.paused = not state.paused
+                    # Capture a new frame and re-run the whole pipeline.
+                    state.run_capture(opts, cli, workdir)
                 elif key == "c":
                     state.show_circles = not state.show_circles
                 elif key == "r":
                     state.t = 0.0
-                elif key == "a":
-                    state.reanalyze = True
+                elif key == "p":
+                    state.paused = not state.paused
                 elif key in ("+", "="):
                     state.speed = min(1.5, state.speed * 1.5)
                 elif key in ("-", "_"):
@@ -695,6 +771,10 @@ def main() -> int:
                     state.zoom = max(1.0, state.zoom / 1.25)
 
                 now = time.perf_counter()
+                if opts.auto_every > 0 and now - last_auto >= opts.auto_every:
+                    last_auto = now
+                    state.run_capture(opts, cli, workdir)
+
                 dt = now - last
                 last = now
                 if not state.paused:

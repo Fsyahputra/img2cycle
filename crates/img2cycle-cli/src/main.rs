@@ -31,6 +31,11 @@ struct Args {
     #[arg(long)]
     top: Option<usize>,
 
+    /// Also write the segmentation mask (object = white) to this PNG.
+    /// This is what the pipeline treated as the subject.
+    #[arg(long)]
+    mask: Option<PathBuf>,
+
     /// Pretty-print the JSON output.
     #[arg(long)]
     pretty: bool,
@@ -58,6 +63,11 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut set = img2cycle_core::run_pipeline(&bytes, &opts)?;
+
+    if let Some(path) = &args.mask {
+        let mask = img2cycle_core::segment_mask(&bytes, &opts)?;
+        mask.save(path)?;
+    }
 
     if let Some(k) = args.top {
         for epicycle in &mut set.epicycles {

@@ -128,6 +128,18 @@ pub fn run_pipeline_from_mask(
     })
 }
 
+/// Decode image bytes and return the segmentation mask (object = 255).
+///
+/// Useful for inspecting or displaying what the pipeline considered foreground
+/// before the contour stage runs.
+pub fn segment_mask(
+    bytes: &[u8],
+    opts: &PipelineOptions,
+) -> Result<image::GrayImage, Error> {
+    let gray = line::decode_to_gray(bytes)?;
+    line::segment_largest_foreground(&gray, opts.threshold)
+}
+
 /// Convenience wrapper that decodes bytes and runs the contour + FFT stages on
 /// the grayscale image as-is (no segmentation).
 pub fn run_pipeline_from_gray(
