@@ -7,6 +7,32 @@ the models, or the numbers in the README.
 Deeper detail lives in [`docs/deployment.md`](docs/deployment.md) (Lambda vs
 Workers, the glibc trap, cost) and the README's *Develop* section.
 
+## Deployment target: AWS Lambda, native x86_64
+
+The service target is a Lambda container image running the **native** binary
+(`x86_64-unknown-linux-gnu` target built on Amazon Linux 2023). WebAssembly is
+**not a requirement any more** — it was a constraint from an earlier Cloudflare
+Workers plan, and that plan was dropped because both learned models exceed the
+128 MB isolate limit (see `docs/deployment.md`).
+
+What that changes in practice:
+
+- **Dependency choice is unconstrained.** It is now fine to pull in a crate that
+  only builds natively (an `onnxruntime` binding, `rayon`, `std::thread`, a C
+  library) if it measurably helps. Do not reject a dependency because it is not
+  wasm-ready.
+- **`img2cycle-core` still happens to compile for `wasm32-unknown-unknown`** and
+  it is nice if it keeps doing so, because it costs nothing today (no wasm-only
+  shims, no threads, no clock). Treat it as a bonus to preserve, not a gate to
+  pass: if a native-only dependency earns its place, take the dependency.
+- **Threads in the core are still off**, for a different reason than before: at
+  the 2 GB Lambda memory size you get ~1 vCPU, and `tract-linalg/multithread-mm`
+  measured *slower* here (887 ms vs 640 ms) because the matrices are too small
+  for rayon dispatch to pay off. If the memory size is raised, re-measure before
+  assuming threads stay useless.
+- **The core stays clock-free** regardless. Timing belongs to the caller
+  (`--stats` in the CLI), not to a numerics library.
+
 ## Build: use the default profile, not `--release`
 
 | Command | Rebuild after touching a `.rs` | Face inference |
@@ -122,8 +148,10 @@ objdump -T target/release/img2cycle | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail 
   classes)` groups. Face knowledge lives in `img2cycle-segment`.
 - Core is pure numerics: no pixel coordinates in the output, no styling.
   Placement is `transform`'s job; `center` stays ~`{0,0}`.
-- Core must compile for `wasm32-unknown-unknown`, and must not use threads or
-  clocks.
+- Core stays clock-free and, for now, single-threaded — but **not** because of
+  WebAssembly. See *Deployment target* above for the actual reasons.
+- `img2cycle-core` still compiles for `wasm32-unknown-unknown`; keep that
+  working if it is free, but it is not a hard requirement (see above).
 - Return **all** Fourier terms. Truncation is `--top` at the CLI/styling layer.
 - Single-object mode keeps `transform = { scale: 0.5, offset: {0.5, 0.5} }` so
   old consumers keep working. `crates/img2cycle-core/src/lib.rs` has a test
@@ -148,8 +176,17 @@ objdump -T target/release/img2cycle | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail 
 ```sh
 cargo test -q --workspace                       # 13 tests
 cargo clippy -q --workspace --all-targets       # expect 0 warnings
+```
+
+Optional smoke test, only because it is free right now and catches accidental
+native-only coupling in the core:
+
+```sh
 cargo build -q --target wasm32-unknown-unknown -p img2cycle-core
 ```
+
+A failure there is not automatically a blocker — check whether the cause is a
+deliberate native dependency (see *Deployment target*) or an accidental one.
 
 If you touched the pipeline, also diff the JSON against the previous commit on
 a real portrait. The performance work above changed nothing in the output —

@@ -1,7 +1,13 @@
 # Deploying img2cycle as a service
 
-Two targets have been evaluated: AWS Lambda and Cloudflare Workers. They fail
-in different places, and the reason matters more than the numbers.
+**Decision: AWS Lambda, native x86_64, as a container image.** Cloudflare
+Workers was evaluated and rejected — both learned models exceed the 128 MB
+isolate limit. This is why WebAssembly is no longer a requirement anywhere in
+the codebase; see `AGENTS.md`.
+
+The rest of this document keeps the measurements behind that decision, because
+they are the reason the constraint was dropped and they should not be
+re-litigated from memory.
 
 ## What we actually need to run
 
@@ -27,6 +33,12 @@ would still have to pull the model in from R2.
 
 Lambda has no such problem: 128 MB–10 GB of memory, and the model can be baked
 into the deployment artifact instead of fetched.
+
+**Consequence for the codebase:** the WASM target is no longer a gate. Native
+dependencies are allowed if they help — an `onnxruntime` binding, rayon, a C
+library. `img2cycle-core` still compiles for `wasm32-unknown-unknown` because it
+currently costs nothing, and that build is kept as a smoke test, but it must not
+block a better native implementation.
 
 ## The one real Lambda blocker: glibc
 

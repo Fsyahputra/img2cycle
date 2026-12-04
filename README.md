@@ -95,7 +95,8 @@ job, not `center`'s.
 - `terms` is sorted by `amp` descending (largest circle first) and contains **all** terms.
 - `path_length` is in canonical units (`2π` ≈ unit circle).
 - `reconstruction_error` is the maximum absolute deviation of the **full** model against the sampled contour. `--top K` only trims the serialised terms for the styling layer; it does not rewrite this value.
-- `stats` timings are `null`/absent on WebAssembly (no clock).
+- `stats` timings are `null`/absent when the core runs without a clock (the
+  WASM build).
 
 ## CLI
 
@@ -252,13 +253,22 @@ controls the square resolution handed to the core (default 512).
 
 Override the core binary location with `IMG2CYCLE_BIN=/path/to/img2cycle`.
 
-## WebAssembly
+## WebAssembly (not the deployment target)
 
-`img2cycle-core` compiles to `wasm32-unknown-unknown` (`cargo check -p
-img2cycle-core --target wasm32-unknown-unknown`). Timings are omitted there.
-For browser inference with a learned segmenter, the plan is a separate
-dynamically loaded WASM module plus an ONNX model fetched at runtime — never
-bundled.
+The service ships as a **native** binary on AWS Lambda (see *Deploying*).
+WebAssembly was a constraint from an earlier Cloudflare Workers plan that was
+dropped: both learned models exceed the 128 MB Workers isolate, so WASM is no
+longer a gate on dependency choices.
+
+`img2cycle-core` nevertheless still compiles to `wasm32-unknown-unknown`:
+
+```sh
+cargo build -p img2cycle-core --target wasm32-unknown-unknown
+```
+
+That property costs nothing today (no threads, no clock, no wasm-only shims) and
+is cheap to keep, so it is used as a smoke test for accidental native coupling.
+It is not a requirement: a native-only crate is acceptable if it earns its place.
 
 ## Deploying
 
