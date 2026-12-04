@@ -105,28 +105,50 @@ Baseline was ~2321 ms end-to-end for a 512×451 portrait. It is now ~640 ms.
    887 ms vs 640 ms; the matrices are too small for rayon dispatch overhead to
    pay off. Don't re-add it without re-measuring on the actual target.
 
-## Deployment: the glibc trap
+## Deployment: cross-compiling for Lambda (solved)
 
-`target/release/img2cycle` built on Arch links against **glibc 2.43/2.44**
-(only 9 symbols: `sinh`, `cosh`, `asinf`, `acosf`, `asinhf`, … from libm).
-Amazon Linux 2023 — the Lambda runtime — has **glibc 2.34**. The binary will
-not start there.
+A local `--release` build on Arch links against **glibc 2.43/2.44**. Amazon
+Linux 2023 — the Lambda runtime — has **glibc 2.34**. That binary will not
+start there. Only nine libm symbols cause it (`sinh`, `cosh`, `asinf`, `acosf`,
+`asinhf`, …).
 
-So a Lambda bundle **cannot** be built by copying the local release binary.
-Options, in order of preference:
-
-1. Build inside `public.ecr.aws/lambda/provided:al2023` (Docker) — needs the
-   docker daemon, which is not running here and needs a sudo password.
-2. `x86_64-unknown-linux-musl` — needs `musl-gcc` or `zig` as the C compiler,
-   neither is installed. No passwordless way to add them.
-3. `RUSTFLAGS="-C target-feature=+crt-static"` fails: it breaks proc-macro
-   crates ("cannot produce proc-macro ... does not support these crate types").
-
-Check with:
+**Always build Lambda artifacts with the glibc pinned to 2.34.** No Docker, no
+root:
 
 ```sh
-objdump -T target/release/img2cycle | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail -3
+# one-time, no system install
+uv pip install --python .venv/bin/python ziglang
+
+PATH="$PWD/.venv/lib/python3.13/site-packages/ziglang:$PATH" \
+  cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.34 -p img2cycle-cli
 ```
+
+The `.2.34` suffix is the trick: Zig links normally but refuses newer glibc
+symbols. `cargo-lambda` uses this same mechanism by default.
+
+Verified result: highest required glibc went from **2.44 to 2.34**, zero symbols
+≥ 2.35, binary 27.1 MiB, and both the Otsu (11.6 ms) and face (14 ms pipeline,
+12 parts) paths run correctly. Cold build 8m31, incremental afterwards.
+
+The runtime test above only proves the code works — it ran on this host, which
+has glibc 2.44. Lambda compatibility comes from the symbol table; that is what
+`objdump` is for.
+
+Verify **every** artifact before shipping:
+
+```sh
+objdump -T target/x86_64-unknown-linux-gnu/release/img2cycle \
+  | grep -oE "GLIBC_2\.[0-9]+" | sort -Vu | tail -1
+# must print GLIBC_2.34
+```
+
+A plain `cargo build --release` or a `cargo zigbuild` **without** the `.2.34`
+suffix both produce a binary that will not start on Lambda.
+
+Rejected alternatives: Docker on `provided:al2023` (works, but the daemon needs
+a sudo password here — keep as fallback), `*-musl` (unnecessary once glibc can
+be pinned), and `-C target-feature=+crt-static` (breaks proc-macro crates, and
+`zig cc` does not support it for `*-gnu`).
 
 ## Platform constraints
 
@@ -134,12 +156,30 @@ objdump -T target/release/img2cycle | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail 
   ~163 MiB, so the face path does not fit. The Otsu path (14 MiB) does.
 - Cloudflare Pages: **25 MiB per file**. The face model (50 MiB) cannot be
   bundled; serve it from R2 and `fetch()` it.
-- Lambda: zip 50 MB via console / 250 MB unzipped via S3; container images up
-  to 10 GB; memory 128 MB–10 GB (2 GB gives ~1 vCPU); `/tmp` 512 MB–10 GB;
+- Lambda runtime: **`provided.al2023` only** — `provided.al2` reached EOL on
+  30 Jun 2026. `provided.al2023` deprecates 30 Jun 2029.
+- Lambda packaging: **zip 50 MB via console / 250 MB unzipped via S3**;
+  container images up to 10 GB. Measured payload: 27.1 MiB binary + 50.2 MiB
+  model = **77.3 MiB unzipped / 57.0 MiB zipped**, so a zip fits. Upload via
+  S3 because the console caps at 50 MB.
+- Lambda limits: memory 128 MB–10 GB (2 GB gives ~1 vCPU); `/tmp` 512 MB–10 GB;
   buffered response capped at 6 MB. Our full output is 830 KiB for all terms,
   or 54 KiB with `--top 64`.
 - Lambda bills the INIT phase. The model parse is ~86–243 ms depending on load,
   so keep it in a `OnceCell` outside the handler.
+
+### Rust crate versions (re-check, they move)
+
+| Crate | Version at last check |
+| --- | --- |
+| `lambda_runtime` | 1.5.0 (released 2026-10-21), MSRV 1.84.0 |
+| `cargo-lambda` | 1.9.2; default compiler `cargo-zigbuild` |
+| `cargo-zigbuild` | 0.24.1 |
+
+`lambda_runtime` **1.x** uses `service_fn` + `LambdaEvent` +
+`lambda_runtime::run`. The 0.x handler shape is gone — do not copy old
+examples from memory.
+
 
 ## Code invariants
 

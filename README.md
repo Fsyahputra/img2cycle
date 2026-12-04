@@ -274,9 +274,26 @@ place. Build it only when a browser consumer is actually planned.
 ## Deploying
 
 See [`docs/deployment.md`](docs/deployment.md). The short version: AWS Lambda,
-as a **container image**, because both learned models exceed the 128 MB Workers
-isolate. The binary must be built inside an Amazon Linux 2023 image — a local
-release build links against glibc 2.43 and will not start on AL2023's 2.34.
+native x86_64, `provided.al2023`, shipped as a zip.
+
+A local release build links against glibc 2.43/2.44 and **will not start** on
+AL2023's glibc 2.34. Build the artifact with the glibc pinned instead of using
+Docker:
+
+```sh
+uv pip install --python .venv/bin/python ziglang   # one-time, no root
+
+PATH="$PWD/.venv/lib/python3.13/site-packages/ziglang:$PATH" \
+  cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.34 -p img2cycle-cli
+```
+
+That takes the required glibc down to 2.34 with zero symbols above it, at the
+cost of a 27 MiB binary instead of 20 MiB. Verify before every deploy:
+
+```sh
+objdump -T target/x86_64-unknown-linux-gnu/release/img2cycle \
+  | grep -oE "GLIBC_2\.[0-9]+" | sort -Vu | tail -1   # must say GLIBC_2.34
+```
 
 ## Develop
 
