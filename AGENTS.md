@@ -216,6 +216,14 @@ examples from memory.
 
 ## Lambda handler gotchas
 
+- **The function is deployed.** Account `057704056985`, region `ap-southeast-2`,
+  function `img2cycle`, 2000 MB, `provided.al2023`, log retention 7 days.
+  Measured there: `otsu` 17.8 ms warm, `face` 1833 ms cold → 745 ms warm,
+  `segment` 1641 ms. See `docs/deployment.md`.
+- **Delivered output differs from local builds at 1e-14, not more.** The
+  zigbuild binary links glibc 2.34 while a local build uses 2.44, and the libm
+  `sin`/`cos` differ in the last bits. Frequencies match exactly; `amp`/`phase`
+  differ by at most ~3.5e-14 relative. Do not chase this as a bug.
 - The crate is `crates/img2cycle-lambda`, binary name **`bootstrap`** (custom
   runtimes look for that exact file). It depends on core + segment, never the
   CLI.

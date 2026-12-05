@@ -164,27 +164,83 @@ It asserts the success path posts to `/invocation/{id}/response`, and that an
 invalid payload posts a Lambda-shaped error to `/invocation/{id}/error` instead
 of a response.
 
-## Deployment plan
+## Deployed: live in ap-southeast-2
 
-**Package: zip, not container image.** This changed once cross-compiling was
-solved. Measured: the `bootstrap` binary is **24.2 MiB** (smaller than the
-27.1 MiB CLI — no `clap`), the pruned face model is 50.2 MiB and u2netp 4.4 MiB,
-so the full payload is **78.7 MiB uncompressed / 59.9 MiB zipped**. That is
-under the **250 MB unzipped** zip limit (upload via S3; the console limit is
-50 MB). A container image allows 10 GB but adds an ECR round-trip for no
-benefit here. Keep Docker/ECR as the fallback if the payload ever outgrows the
-zip limit.
+Deployed and verified on 2026-12-05 in account `057704056985`, region
+`ap-southeast-2`. Everything below is measured from the running function, not
+projected.
 
-1. **Build** — `./tools/build_lambda.sh`. It zigbuilds with the glibc pin,
-   refuses to package an artifact that requires anything newer than
-   `GLIBC_2.34`, then zips `bootstrap` + `models/`.
-2. **Runtime** — `provided.al2023`, `--memory-size 2000` (about 1 vCPU).
-   Below 512 MB the face path is at risk: BiSeNet peaks around 163 MiB.
-3. **Upload** — via S3, because the console caps zips at 50 MB and ours is
-   59.9 MiB.
-4. **Measure** — compare cold vs warm in CloudWatch. Cold includes the model
-   parse (logged as `face model loaded (cold)` with its duration); warm should
-   be inference plus contour work only.
+| Resource | Name |
+| --- | --- |
+| Function | `img2cycle` |
+| Role | `img2cycle-lambda` (only `AWSLambdaBasicExecutionRole`) |
+| Bucket | `img2cycle-lambda-057704056985` (public access blocked) |
+| Log group | `/aws/lambda/img2cycle`, **retention 7 days** |
+
+Configuration: `provided.al2023`, x86_64, **2000 MB**, 30 s timeout,
+code 62,778,075 bytes.
+
+**Package: zip, not container image.** Measured: `bootstrap` is **24.2 MiB**
+(smaller than the 27.1 MiB CLI — no `clap`), the pruned face model 50.2 MiB,
+u2netp 4.4 MiB, so the payload is **78.7 MiB uncompressed / 59.9 MiB zipped**.
+Under the 250 MB unzipped zip limit; over the 50 MB console limit, so it must
+be uploaded via S3.
+
+### Measured in AWS
+
+| Mode | Duration (cold) | Duration (warm) | Max memory | Parts |
+| --- | --- | --- | --- | --- |
+| `otsu` | — | **17.8 ms** | 226 MB | 1 |
+| `face` | **1833 ms** billed (1777 ms duration + 48.8 ms init) | **745–756 ms** | 226 MB | 12 |
+| `segment` | 1641 ms | — | 360 MB | 1 |
+
+The face model parse logs as `face model loaded (cold) ... ms=960` on the
+first call and is **absent** on every later call to the same environment — the
+`OnceLock` cache is doing exactly what it was written for. Cold → warm is a
+**2.4× speed-up** on the face path.
+
+**Memory is not the sizing constraint it looked like.** BiSeNet peaked at
+226 MB in Lambda (measured locally at ~163 MiB), and the saliency path at
+360 MB. 512 MB would therefore be enough for `face`, and `segment` needs at
+least 512 MB but comfortably 1024 MB. 2000 MB is generous; a later revision
+could try 1024 MB and re-measure.
+
+### Correctness in AWS
+
+Output was compared against the local CLI for the same portrait: **12 parts,
+identical labels and identical frequencies for all 64 terms**, with a maximum
+relative difference of **3.5e-14** (float rounding, not a behavioural
+difference). The error path returns `{"errorType":"InvalidInput", ...}` with
+HTTP 200 + `FunctionError: Unhandled`, as Lambda expects.
+
+### Cost
+
+Rates are the published ap-southeast-2 x86_64 prices, applied to measured
+durations:
+
+| Usage | Cost |
+| --- | --- |
+| 100 invocations/month (30% cold) | $0.0035 |
+| 1,000 invocations/month (10% cold) | $0.028 |
+| 10,000 invocations/month (5% cold) | $0.26 |
+| S3 storage 59.9 MiB | $0.0015/month |
+
+The account is on the **FREE plan** with **$119.999973** of credits valid
+until **2027-06-03**. Lambda's 1M requests + 400k GB-seconds per month is an
+*Always Free* offer that applies to both plan types, so ordinary usage is
+covered; S3 falls outside it and draws on credits at ~$0.0015/month. The
+binding limit is the plan expiry date, not money.
+
+### Deploying again
+
+1. `./tools/build_lambda.sh` — zigbuilds with the glibc pin, refuses to
+   package an artifact requiring anything newer than `GLIBC_2.34`, then zips.
+2. Upload the zip to the bucket (via S3; it is over the 50 MB console limit).
+3. `aws lambda update-function-code --function-name img2cycle --s3-bucket
+   img2cycle-lambda-057704056985 --s3-key img2cycle-lambda.zip`
+4. Re-run the local harness first: `python3 tools/test_lambda_local.py
+   --mode face` catches protocol and payload mistakes without spending a
+   deploy.
 
 ### Measured locally (this machine, powersave governor — trust ratios)
 
