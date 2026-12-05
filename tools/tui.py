@@ -603,9 +603,15 @@ def capture_and_analyze(
         input_png = workdir / "capture_input.png"
         mask_png = workdir / "capture_mask.png"
         small = prepare_for_core(frame, opts.analysis_size)
-        if not cv2.imwrite(str(input_png), small):
+
+        # Write to a temp name and rename into place: rename is atomic, so the
+        # core can never open a half-written PNG. cv2.imwrite writes in place,
+        # which is how a concurrent reader ended up with a CRC error.
+        staging = workdir / "capture_input.tmp.png"
+        if not cv2.imwrite(str(staging), small):
             state.set_error("failed to write capture", 0.0)
             return
+        os.replace(staging, input_png)
 
         # Store the exact image that was sent to the pipeline, so the camera
         # pane can show "what was analysed" instead of a moving live feed.
@@ -924,7 +930,15 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     opts = parse_args()
     cli = find_cli()
-    workdir = Path(tempfile.gettempdir()) / "opencode" / "img2cycle"
+    # One workdir per process. A shared path meant two TUIs (or a TUI and a
+    # rerun) wrote capture_input.png while the other was reading it, which the
+    # core reported as "Png: CRC error" — a read/write race, not a bad capture.
+    workdir = (
+        Path(tempfile.gettempdir())
+        / "opencode"
+        / "img2cycle"
+        / f"run-{os.getpid()}"
+    )
 
     console = Console(width=opts.width, height=opts.height, force_terminal=not opts.once)
     state = State()
