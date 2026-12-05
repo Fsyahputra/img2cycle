@@ -175,6 +175,11 @@ img2cycle portrait.jpg --face-model bisenet_resnet18.onnx --pretty
 img2cycle portrait.jpg --face-model bisenet_resnet18.onnx --parts-main --top 64
 ```
 
+The class order comes from the weights' own training-mask script, not from the
+ONNX file (which stores none) and not from the CelebAMask-HQ paper (which
+differs). Using the paper's order silently swaps `hat` onto the neck; see the
+*Models* section of `AGENTS.md`.
+
 Both models are optional and loaded at runtime:
 
 ```sh

@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>img2cycle SDK — canvas demo</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center;
+    background: #12121a; color: #e8e8f0;
+    font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, sans-serif;
+  }
+  main { width: min(960px, 100vw); padding: 24px; display: grid; gap: 16px; }
+  h1 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: .01em; }
+  p  { margin: 0; color: #9a9aae; font-size: 13px; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  canvas {
+    width: 100%; height: auto; display: block; border-radius: 12px;
+    background: #0b0b12; border: 1px solid #262634;
+  }
+  button, select, input[type=text] {
+    font: inherit; font-size: 13px; color: #e8e8f0; background: #1c1c27;
+    border: 1px solid #2e2e3e; border-radius: 8px; padding: 7px 11px;
+  }
+  button { cursor: pointer; }
+  button:hover { background: #242432; }
+  button:disabled { opacity: .5; cursor: default; }
+  input[type=range] { flex: 1; min-width: 120px; }
+  .status { font-size: 12px; color: #7d7d92; font-family: ui-monospace, monospace; }
+  .err { color: #ff8a8a; }
+  .chain { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  @media (max-width: 640px) { .chain { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <div>
+    <h1>img2cycle — SDK demo</h1>
+    <p>The caller below never touches <code>freq</code>, <code>amp</code>, <code>phase</code>,
+       <code>transform</code> or <code>offset</code>. It only draws pixels.</p>
+  </div>
+
+  <div class="row">
+    <input type="file" id="file" accept="image/*">
+    <select id="mode">
+      <option value="otsu">otsu</option>
+      <option value="segment">segment</option>
+      <option value="face">face</option>
+    </select>
+    <select id="fill">
+      <option value="contain">contain</option>
+      <option value="cover">cover</option>
+      <option value="stretch">stretch</option>
+    </select>
+    <label class="row"><input type="checkbox" id="rings"> circles</label>
+    <label class="row"><input type="checkbox" id="animate" checked> animate</label>
+  </div>
+
+  <div class="row">
+    <span class="status">t</span>
+    <input type="range" id="t" min="0" max="1" step="0.001" value="0">
+    <span class="status" id="tval">0.000</span>
+  </div>
+
+  <canvas id="canvas" width="920" height="620"></canvas>
+  <div class="status" id="status">pick an image</div>
+</main>
+
+<script type="module">
+// Imports the built artefact, not the sources: browsers do not strip TypeScript
+// types, and this is what a consumer actually loads. Run `npm run build` first,
+// then serve sdk/ts over HTTP (file:// blocks module imports).
+import { Img2Cycle } from "../dist/index.js";
+
+const canvas = document.querySelector("#canvas");
+const ctx = canvas.getContext("2d");
+const statusEl = document.querySelector("#status");
+const tInput = document.querySelector("#t");
+const tLabel = document.querySelector("#tval");
+const modeSel = document.querySelector("#mode");
+const fillSel = document.querySelector("#fill");
+const ringsBox = document.querySelector("#rings");
+const animateBox = document.querySelector("#animate");
+
+// Browser caveat, stated plainly: a token shipped in a page is public. This
+// demo reads it from the URL hash (?token=…) or localStorage so it is not
+// baked into the file, but anything the browser holds is readable by the user.
+const params = new URLSearchParams(location.search);
+const url = params.get("url") ?? localStorage.getItem("img2cycle.url");
+const token = params.get("token") ?? localStorage.getItem("img2cycle.token");
+if (url) localStorage.setItem("img2cycle.url", url);
+if (token) localStorage.setItem("img2cycle.token", token);
+
+let client = null;
+let scene = null;
+let imageBitmap = null;
+let sourceBytes = null;
+let sourceSize = null;
+let t = 0;
+let raf = 0;
+
+const PALETTE = [
+  "#5ac8fa", "#ffd60a", "#ff9f0a", "#ff375f", "#bf5af2",
+  "#64d2ff", "#30d158", "#ff6961", "#a2845e", "#8e8e93",
+  "#5e5ce6", "#ff2d55",
+];
+
+function setStatus(text, isError = false) {
+  statusEl.textContent = text;
+  statusEl.classList.toggle("err", isError);
+}
+
+function clientOrExplain() {
+  if (!url || !token) {
+    setStatus("missing url/token — open this page with ?url=…&token=…", true);
+    return null;
+  }
+  return new Img2Cycle({ url, token });
+}
+
+/** Redraw the scene at time t. This is the whole render loop. */
+function draw() {
+  if (!scene) return;
+  const { width, height } = canvas;
+
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  ctx.fillStyle = "#0b0b12";
+  ctx.fillRect(0, 0, width, height);
+
+  // The source image, dimmed, so placement can be checked against it.
+  if (imageBitmap) {
+    ctx.globalAlpha = 0.18;
+    ctx.drawImage(imageBitmap, scene.box.x, scene.box.y, scene.box.width, scene.box.height);
+    ctx.globalAlpha = 1;
+  }
+
+  const frame = scene.frame(t);
+
+  scene.parts.forEach((part, index) => {
+    const color = part.label ? PALETTE[hash(part.label) % PALETTE.length] : PALETTE[0];
+
+    // Filled contour: a single Path2D built from the SDK's SVG string.
+    ctx.globalAlpha = 0.14;
+    ctx.fillStyle = color;
+    ctx.fill(new Path2D(part.svgPath));
+    ctx.globalAlpha = 1;
+
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.5;
+    ctx.stroke(new Path2D(part.svgPath));
+
+    if (ringsBox.checked) {
+      const rings = frame.parts[index].rings;
+      ctx.globalAlpha = 0.35;
+      ctx.lineWidth = 0.8;
+      for (const ring of rings) {
+        ctx.beginPath();
+        ctx.arc(ring.x, ring.y, Math.abs(ring.r), 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    const pen = frame.parts[index].pen;
+    ctx.fillStyle = "#fff";
+    ctx.beginPath();
+    ctx.arc(pen.x, pen.y, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+  });
+
+  const bounds = scene.bounds();
+  setStatus(
+    `${scene.parts.length} parts · ${scene.image.width}×${scene.image.height} · ` +
+    `bounds ${bounds.width.toFixed(0)}×${bounds.height.toFixed(0)} · t=${t.toFixed(3)}`,
+  );
+}
+
+function hash(text) {
+  let h = 0;
+  for (let i = 0; i < text.length; i += 1) h = (h * 31 + text.charCodeAt(i)) | 0;
+  return Math.abs(h);
+}
+
+async function rebuild() {
+  if (!client) return;
+  if (!sourceBytes) {
+    setStatus("pick an image first");
+    return;
+  }
+
+  setStatus("calling Lambda…");
+  try {
+    scene = await client.scene(sourceBytes, {
+      viewport: { width: canvas.width, height: canvas.height },
+      mode: modeSel.value,
+      fill: fillSel.value,
+      pixelRatio: window.devicePixelRatio > 1 ? window.devicePixelRatio : 1,
+      terms: 48,
+      imageSize: sourceSize,
+    });
+    draw();
+  } catch (err) {
+    setStatus(`${err.name ?? "error"}: ${err.message ?? err}`, true);
+  }
+}
+
+document.querySelector("#file").addEventListener("change", async (event) => {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  sourceBytes = new Uint8Array(await file.arrayBuffer());
+  imageBitmap = await createImageBitmap(new Blob([sourceBytes], { type: file.type }));
+  sourceSize = { width: imageBitmap.width, height: imageBitmap.height };
+  await rebuild();
+});
+
+for (const control of [modeSel, fillSel]) {
+  control.addEventListener("change", () => void rebuild());
+}
+
+ringsBox.addEventListener("change", draw);
+
+tInput.addEventListener("input", () => {
+  t = Number(tInput.value);
+  tLabel.textContent = t.toFixed(3);
+  if (!animateBox.checked) draw();
+});
+
+function loop() {
+  if (animateBox.checked) {
+    t = (t + 0.0025) % 1;
+    tInput.value = String(t);
+    tLabel.textContent = t.toFixed(3);
+    draw();
+  }
+  raf = requestAnimationFrame(loop);
+}
+
+client = clientOrExplain();
+if (client) {
+  setStatus("ready — pick an image");
+  requestAnimationFrame(loop);
+}
+
+// Resize the backing store to match the element, keeping the aspect ratio.
+function syncCanvasSize() {
+  const rect = canvas.getBoundingClientRect();
+  const ratio = window.devicePixelRatio || 1;
+  canvas.width = Math.round(rect.width * ratio);
+  canvas.height = Math.round(rect.width * 0.67 * ratio);
+  if (scene) void rebuild();
+}
+
+new ResizeObserver(syncCanvasSize).observe(canvas);
+</script>
+</body>
+</html>

@@ -427,17 +427,13 @@ fn run_face(
     let image = decode_image(bytes)?;
     let labeled = parser.parse(&image).map_err(pipeline_failure)?;
 
-    let mut groups = img2cycle_segment::face::face_groups();
-    if parts_main {
-        groups.retain(|(name, _)| {
-            matches!(
-                *name,
-                "face" | "hair" | "eyes" | "brows" | "nose" | "mouth" | "lips"
-            )
-        });
-    }
+    let group_list = if parts_main {
+        img2cycle_segment::face::face_groups_main()
+    } else {
+        img2cycle_segment::face::face_groups()
+    };
 
-    img2cycle_core::run_pipeline_from_labeled_mask(&labeled, &groups, options)
+    img2cycle_core::run_pipeline_from_labeled_mask(&labeled, &group_list, options)
         .map_err(pipeline_failure)
 }
 

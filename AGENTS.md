@@ -327,3 +327,27 @@ Never commit `.onnx` files (`/models/*.onnx` is gitignored). Fetch and prune:
 BiSeNet needs ImageNet normalisation (mean `0.485/0.456/0.406`, std
 `0.229/0.224/0.225`). Skipping it makes the model label 89% of a face "skin" —
 this was a real bug here.
+
+**ONNX files do not carry class names.** The face model's output is
+`[1, 19, H, W]`; nothing in the 52 MB graph says what channel 14 means (grep
+the file for `brow`/`neck`/`hair` and you get zero hits). The order is defined
+by whatever built the training masks, so it must be read from the weights'
+source, not from memory or from the CelebAMask-HQ paper.
+
+These weights are `zllrunning/face-parsing.PyTorch` (mirrored at
+`thedemons/mirayu-models/bisenet-resnet18-celebamask`). Its
+`prepropess_data.py` is the authority:
+
+```python
+atts = ['skin', 'l_brow', 'r_brow', 'l_eye', 'r_eye', 'eye_g', 'l_ear',
+        'r_ear', 'ear_r', 'nose', 'mouth', 'u_lip', 'l_lip', 'neck',
+        'neck_l', 'cloth', 'hair', 'hat']
+for l, att in enumerate(atts, 1):
+```
+
+The paper's ordering (`nose` at 2, `hat` at 14) is **different** and was used
+here for a long time. It does not fail — it silently mislabels: `hat` landed on
+the neck, `hair` on the lips, `neck` 24 px off from its own mask centroid.
+Anything that swaps two class names will pass every type check and every unit
+test that does not compare against a real mask. If you touch `CLASS_NAMES`,
+verify against `--mask` output, not by reading the diff.

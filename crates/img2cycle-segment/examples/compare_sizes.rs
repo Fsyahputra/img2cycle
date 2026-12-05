@@ -10,27 +10,32 @@
 use img2cycle_segment::face::{FaceParser, CLASS_NAMES};
 
 /// Distinct, readable colours per class (background stays near-black).
+///
+/// Order matches [`CLASS_NAMES`], which follows the weights' training-mask
+/// script (`prepropess_data.py`), not the CelebAMask-HQ paper. Getting this
+/// wrong is invisible here — the colours would simply be attributed to the
+/// wrong parts — so keep it in sync with `face.rs`.
 fn palette() -> Vec<[u8; 3]> {
     let mut p = vec![[12, 12, 16]; CLASS_NAMES.len()];
     let hues = [
-        [240, 200, 170], // skin
-        [255, 120, 120], // nose
-        [255, 255, 120], // eye_g
-        [120, 220, 255], // l_eye
-        [120, 220, 255], // r_eye
-        [255, 200, 90],  // l_brow
-        [255, 200, 90],  // r_brow
-        [200, 160, 120], // l_ear
-        [200, 160, 120], // r_ear
-        [140, 90, 90],   // mouth
-        [230, 80, 120],  // u_lip
-        [230, 80, 120],  // l_lip
-        [120, 80, 200],  // hair
-        [100, 100, 100], // hat
-        [255, 240, 100], // ear_r
-        [160, 200, 160], // neck_l
-        [180, 180, 170], // neck
-        [80, 110, 200],  // cloth
+        [240, 200, 170], // skin        (1)
+        [255, 200, 90],  // l_brow      (2)
+        [255, 200, 90],  // r_brow      (3)
+        [120, 220, 255], // l_eye       (4)
+        [120, 220, 255], // r_eye       (5)
+        [255, 255, 120], // eye_g       (6)
+        [200, 160, 120], // l_ear       (7)
+        [200, 160, 120], // r_ear       (8)
+        [255, 240, 100], // ear_r       (9)
+        [255, 120, 120], // nose        (10)
+        [140, 90, 90],   // mouth       (11)
+        [230, 80, 120],  // u_lip       (12)
+        [230, 80, 120],  // l_lip       (13)
+        [180, 180, 170], // neck        (14)
+        [160, 200, 160], // neck_l      (15)
+        [80, 110, 200],  // cloth       (16)
+        [120, 80, 200],  // hair        (17)
+        [100, 100, 100], // hat         (18)
     ];
     for (i, c) in hues.iter().enumerate() {
         p[i + 1] = *c;

@@ -99,18 +99,14 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         let img = image::load_from_memory(&bytes)?;
         let labeled = parser.parse(&img)?;
 
-        let mut groups = img2cycle_segment::face::face_groups();
-        if args.parts_main {
-            groups.retain(|(name, _)| {
-                matches!(
-                    *name,
-                    "face" | "hair" | "eyes" | "brows" | "nose" | "mouth" | "lips"
-                )
-            });
-        }
+        let group_list = if args.parts_main {
+            img2cycle_segment::face::face_groups_main()
+        } else {
+            img2cycle_segment::face::face_groups()
+        };
 
         let mut set =
-            img2cycle_core::run_pipeline_from_labeled_mask(&labeled, &groups, &opts)?;
+            img2cycle_core::run_pipeline_from_labeled_mask(&labeled, &group_list, &opts)?;
         if let Some(k) = args.top {
             for epicycle in &mut set.epicycles {
                 epicycle.terms.truncate(k);
