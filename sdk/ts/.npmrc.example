@@ -1,0 +1,17 @@
+# Install this scoped package from GitHub Packages.
+#
+# GitHub credentials only work for the account that owns the package, and only
+# once the package has been granted at least read access under
+# https://github.com/users/Fsyahputra/packages/npm/img2cycle-sdk/settings
+# (default: private to the owner).
+#
+#   npm login --registry=https://npm.pkg.github.com
+#   npm install @fsyahputra/img2cycle-sdk
+#
+# Then put this in the project's .npmrc (or ~/.npmrc):
+@fsyahputra:registry=https://npm.pkg.github.com
+//npm.pkg.github.com/:_authToken=${GITHUB_TOKEN}
+
+# CI: a GITHUB_TOKEN with `read:packages` is enough.
+@fsyahputra:registry=https://npm.pkg.github.com
+//npm.pkg.github.com/:_authToken=${GITHUB_TOKEN}

@@ -4,8 +4,29 @@ Memanggil Lambda `img2cycle` dan mengembalikan **koordinat siap render**. Setela
 `scene()`, tidak ada lagi `freq`, `amp`, `phase`, `transform`, atau `offset` di
 tangan pemanggil — hanya piksel.
 
+## Instalasi
+
+Paket ini diterbitkan ke **GitHub Packages**, bukan npmjs.org, jadi registry-nya
+perlu dinyatakan dulu:
+
+```sh
+npm login --registry=https://npm.pkg.github.com
+npm install @fsyahputra/img2cycle-sdk
+```
+
+`.npmrc` proyek:
+
+```ini
+@fsyahputra:registry=https://npm.pkg.github.com
+//npm.pkg.github.com/:_authToken=${GITHUB_TOKEN}
+```
+
+Butuh `read:packages`. Paketnya privat secara default; beri akses di
+<https://github.com/users/Fsyahputra/packages/npm/img2cycle-sdk/settings> kalau
+orang lain perlu memasangnya. Lihat juga `sdk/ts/.npmrc.example`.
+
 ```ts
-import { Img2Cycle } from "img2cycle-sdk";
+import { Img2Cycle } from "@fsyahputra/img2cycle-sdk";
 
 const client = new Img2Cycle({ url, token });
 
@@ -49,7 +70,7 @@ Presedensi: `new Img2Cycle({ url, token })` → `process.env` → `.env` →
 gagal dengan pesan jelas. `.env` tidak pernah di-commit.
 
 ```ts
-import { fromEnv } from "img2cycle-sdk/node";
+import { fromEnv } from "@fsyahputra/img2cycle-sdk/node";
 const client = fromEnv();
 ```
 

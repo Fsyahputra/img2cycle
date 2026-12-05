@@ -1,10 +1,29 @@
 {
-  "name": "img2cycle-sdk",
+  "name": "@fsyahputra/img2cycle-sdk",
   "version": "0.1.0",
-  "private": true,
-  "description": "TypeScript client for the img2cycle Lambda Function URL: image in, screen-space epicycle coordinates out.",
+  "description": "Call an img2cycle Lambda and get screen-space epicycle coordinates: image in, ready-to-draw paths, rings and pen positions out.",
   "type": "module",
   "license": "MIT",
+  "author": "Fsyahputra",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Fsyahputra/img2cycle.git",
+    "directory": "sdk/ts"
+  },
+  "homepage": "https://github.com/Fsyahputra/img2cycle#readme",
+  "bugs": {
+    "url": "https://github.com/Fsyahputra/img2cycle/issues"
+  },
+  "keywords": [
+    "epicycles",
+    "fourier",
+    "image",
+    "segmentation",
+    "canvas",
+    "svg",
+    "lambda",
+    "sdk"
+  ],
   "engines": {
     "node": ">=22.6"
   },
@@ -22,14 +41,19 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test test/*.test.ts",
     "test:watch": "node --test --watch test/*.test.ts",
-    "fixtures": "node scripts/refresh_fixtures.ts"
+    "fixtures": "node scripts/refresh_fixtures.ts",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
