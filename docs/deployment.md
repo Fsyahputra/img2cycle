@@ -78,7 +78,7 @@ newer than glibc 2.34.
 | Would start on AL2023 | no | **yes** |
 | Otsu path runs | yes (on this host only) | yes, 11.6 ms |
 | Face path runs | yes (on this host only) | yes, 14 ms pipeline, 12 parts |
-| Binary size | 20.0 MiB | 27.1 MiB (CLI; `bootstrap` is 24.8) |
+| Binary size | 20.0 MiB | 27.1 MiB (CLI; `bootstrap` is 24.2) |
 | Cold build time | — | 8m31 (incremental afterwards) |
 
 Both binaries were tested on this machine, which has glibc 2.44 — so "runs"
@@ -167,9 +167,9 @@ of a response.
 ## Deployment plan
 
 **Package: zip, not container image.** This changed once cross-compiling was
-solved. Measured: the `bootstrap` binary is **24.8 MiB** (smaller than the
+solved. Measured: the `bootstrap` binary is **24.2 MiB** (smaller than the
 27.1 MiB CLI — no `clap`), the pruned face model is 50.2 MiB and u2netp 4.4 MiB,
-so the full payload is **79.3 MiB uncompressed / 60.0 MiB zipped**. That is
+so the full payload is **78.7 MiB uncompressed / 59.9 MiB zipped**. That is
 under the **250 MB unzipped** zip limit (upload via S3; the console limit is
 50 MB). A container image allows 10 GB but adds an ECR round-trip for no
 benefit here. Keep Docker/ECR as the fallback if the payload ever outgrows the
@@ -181,7 +181,7 @@ zip limit.
 2. **Runtime** — `provided.al2023`, `--memory-size 2000` (about 1 vCPU).
    Below 512 MB the face path is at risk: BiSeNet peaks around 163 MiB.
 3. **Upload** — via S3, because the console caps zips at 50 MB and ours is
-   60.0 MiB.
+   59.9 MiB.
 4. **Measure** — compare cold vs warm in CloudWatch. Cold includes the model
    parse (logged as `face model loaded (cold)` with its duration); warm should
    be inference plus contour work only.
@@ -199,64 +199,69 @@ One process, three invocations, so the model cache is exercised:
 `face` is the one to watch: the model parse is ~20% of the cold cost and zero
 of the warm cost, which is exactly what the `OnceLock` is for.
 
-### The AVIF encoder: a latent footgun, not just dead weight
+### Mask output is restricted to lossless, readable formats
 
-`image`'s default features include `avif`, and in `image` 0.25 that feature
-controls the **encoder** only. The decoder needs a *different* feature,
-`avif-native` (`dav1d` + `mp4parse`), which is not enabled and whose symbols
-are absent from our binaries. So the two halves are asymmetric in a way that
-matters:
+`--mask` calls `save()`, which dispatches purely on the file extension. That
+was a real footgun: a mask is two discrete values per pixel, yet the CLI would
+happily write a **lossy** AVIF (quality 80) of it — and then fail to read the
+file back, because the AVIF decoder needs a feature we do not enable.
+
+The allowed set was derived by testing every extension, not by reading the
+feature list:
+
+| Extension | Verdict |
+| --- | --- |
+| `png`, `bmp`, `tiff`, `pnm` | allowed |
+| `jpg` | rejected — lossy |
+| `avif`, `tga` | rejected — this build can write but cannot read back |
+| `qoi`, `gif`, `ico`, `hdr` | rejected — encoder rejects the `L8` (single-channel) colour type |
+
+Anything else is refused with a message naming the reason and the four formats
+that work. `ico` is worth noting specifically: it also caps dimensions at
+256 px, so a 512 px mask could never have worked there regardless.
+
+### The AVIF encoder: removed
+
+`image`'s default features used to pull **`ravif` → `rav1e`**, a full AV1
+encoder, into every binary that built the workspace together. The reason it was
+removable is an asymmetry inside `image` 0.25:
 
 | Feature | Encoder | Decoder |
 | --- | --- | --- |
-| `avif` (enabled by default) | yes, `ravif` → `rav1e` | **no** |
-| `avif-native` (not enabled) | — | yes, `dav1d` |
+| `avif` (was on by default) | yes, `ravif` → `rav1e` | **no** |
+| `avif-native` (never enabled) | — | yes, `dav1d` |
 
-`image`'s `reading_enabled()` reports `Avif` as readable when `avif` is on, but
-the decoder factory in `image_reader_type.rs` is gated on `avif-native`. The
-result is that **we can write AVIF and cannot read it back**:
+So the default setup could **write** AVIF and could not **read** it back:
+`--mask out.avif` produced a lossy (quality 80) file of a binary mask that
+nothing here could reopen. That is why it was removed — not for size.
 
-```sh
-img2cycle photo.jpg --mask /tmp/m.avif -o /tmp/o.json   # succeeds, writes 2.7 KB
-img2cycle /tmp/m.avif -o /tmp/rt.json                   # "image format Avif is not supported"
-```
+It was never a Lambda win. Measured `rav1e` markers: 33 426 in the debug CLI,
+1 250 in local `--release`, 37 in the zigbuild CLI, and **0** in the zigbuild
+`bootstrap` — because the handler already passed `default-features = false`,
+and feature unification is a workspace effect.
 
-The mask path calls `save()`, which dispatches on the file extension. So
-`--mask out.avif` silently produces a **lossy** AVIF (the default
-`AvifEncoder` quality is 80) of what is supposed to be a binary mask — and
-nothing in the codebase can open it afterwards to check.
+What changed:
 
-Nothing in the repo ever encodes AVIF on purpose. The cost is real but
-small and concentrated, not uniform:
+- `image` is now declared once in `[workspace.dependencies]` with an explicit
+  format list; all four crates use `workspace = true`. One crate opting back
+  into defaults would reintroduce the encoder for every binary, which is why
+  the definition lives in one place with a comment.
+- `rayon` is off. It only gated the `par_*` buffer helpers, which this codebase
+  never calls. Tested after the change: no measurable difference on the Otsu
+  pipeline (11.5–12.1 ms before, 12.2–14.0 ms after, inside governor noise).
+- `tga` was dropped from the list even though it is encodable: `image` has no
+  magic-byte sniffer for it, so it is write-only, the same trap in quieter form.
 
-| Binary | `rav1e` markers |
-| --- | --- |
-| `target/debug/img2cycle` | 33 426 |
-| `target/release/img2cycle` | 1 250 |
-| zigbuild CLI (`img2cycle`) | 37 |
-| zigbuild `bootstrap` (Lambda) | **0** |
+Result: **288 → 237 packages** in `Cargo.lock`, no `rav1e`/`ravif`/
+`avif-serialize`/`y4m`, `rav1e` markers 33 426 → 0 in the debug CLI and
+37 → 0 in the zigbuild CLI (which also went 27.1 → **23.5 MiB**), and the
+pipeline output is byte-identical ignoring the `stats` timings, for both the
+Otsu and face paths. The Lambda artifact went 24.8 → **24.2 MiB**.
 
-The Lambda handler passes `default-features = false` to `image`, and feature
-unification is a *workspace* effect, so when it is built alone `ravif` is
-never pulled in. Building the whole workspace together would reintroduce it —
-another reason the Lambda jumpstart. So: removing `rav1e` would not make the
-Lambda artifact smaller today. What it would do is remove the footgun.
-
-If it is fixed, list formats explicitly instead of relying on defaults, in
-**all three** manifests (features are additive across a workspace):
-
-```toml
-# decode-only: no avif encoder, no lossy mask surprise
-image = { version = "0.25", default-features = false,
-          features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
-```
-
-Two things to decide in the same change: whether AVIF input should be
-supported at all (that means `avif-native`, which is a different and much
-larger dependency), and whether `--mask` should be restricted to lossless
-formats regardless. Not done yet — it touches three manifests and changes what
-every binary accepts, so it belongs in its own measured change.
-
+Verified by comparing the old and new binaries side by side over every
+extension: the behaviour is identical for png/jpg/webp/bmp/tiff/pnm and for the
+ones that already failed (gif/ico/qoi/hdr/tga). The only difference is `avif`
+write, `yes → no`, which is the whole point.
 
 ## Runtime facts to check before writing code
 

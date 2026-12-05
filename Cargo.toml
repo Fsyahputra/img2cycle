@@ -13,6 +13,42 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/Fsyahputra/img2cycle"
 
+# --- Shared dependency policy --------------------------------------------
+#
+# `image` must be declared with explicit formats, never its default features.
+#
+# Why: the `avif` default feature is the *encoder* (ravif -> rav1e, a full AV1
+# encoder), while the decoder needs a different feature (`avif-native`,
+# dav1d + mp4parse) that we do not enable. That asymmetry means the default
+# setup can WRITE an AVIF and cannot READ one back, so `--mask out.avif`
+# silently produced a lossy (quality 80) version of a binary mask that nothing
+# here could reopen. Formats below are decode-and-encode choices we actually
+# use; AVIF is deliberately absent from both.
+#
+# `rayon` is also off: it only gates the `par_*` buffer helpers
+# (images::buffer_par), which this codebase never calls.
+#
+# Every crate must use `workspace = true`, because image features are additive
+# across the workspace — one crate opting back in would drag the encoder into
+# every binary.
+#
+# Formats here are readable. `tga` was tried and dropped: image can encode it
+# but has no magic-byte sniffer for it, so it is write-only — the same trap as
+# AVIF, just quieter. `--mask` also rejects lossy formats at runtime.
+[workspace.dependencies]
+image = { version = "0.25", default-features = false, features = [
+    "jpeg",
+    "png",
+    "webp",
+    "gif",
+    "bmp",
+    "tiff",
+    "ico",
+    "pnm",
+    "qoi",
+    "hdr",
+] }
+
 # --- Build profiles -------------------------------------------------------
 #
 # There are only two profiles on purpose. Having a third "fast" profile meant

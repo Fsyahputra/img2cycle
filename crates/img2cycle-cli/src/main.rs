@@ -8,7 +8,8 @@ use img2cycle_core::PipelineOptions;
 #[derive(Debug, Parser)]
 #[command(name = "img2cycle", version, about)]
 struct Args {
-    /// Input image (PNG, JPEG, WebP, …).
+    /// Input image (PNG, JPEG, WebP, GIF, BMP, TIFF, ICO, PNM, QOI, HDR).
+    /// AVIF is not supported: the decoder needs a feature this build omits.
     input: PathBuf,
 
     /// Write JSON here instead of stdout.
@@ -31,8 +32,9 @@ struct Args {
     #[arg(long)]
     top: Option<usize>,
 
-    /// Also write the segmentation mask (object = white) to this PNG.
-    /// This is what the pipeline treated as the subject.
+    /// Also write the segmentation mask (object = white) to this file.
+    /// This is what the pipeline treated as the subject. Only lossless,
+    /// readable formats are accepted: png, bmp, tiff, pnm.
     #[arg(long)]
     mask: Option<PathBuf>,
 
@@ -116,9 +118,13 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some(path) = &args.mask {
             // Dump the class map so the labels can be inspected.
-            image::GrayImage::from_raw(labeled.width, labeled.height, labeled.labels.clone())
-                .ok_or("mask buffer mismatch")?
-                .save(path)?;
+            let mask = image::GrayImage::from_raw(
+                labeled.width,
+                labeled.height,
+                labeled.labels.clone(),
+            )
+            .ok_or("mask buffer mismatch")?;
+            save_mask(&mask, path)?;
         }
         return emit(set, &args);
     }
@@ -140,8 +146,8 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(path) = &args.mask {
         match &mask {
-            Some(m) => m.save(path)?,
-            None => img2cycle_core::segment_mask(&bytes, &opts)?.save(path)?,
+            Some(m) => save_mask(m, path)?,
+            None => save_mask(&img2cycle_core::segment_mask(&bytes, &opts)?, path)?,
         }
     }
 
@@ -152,6 +158,48 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     emit(set, &args)
+}
+
+/// Save a binary mask, refusing formats that would silently alter it.
+///
+/// A mask is two values per pixel, so anything lossy is wrong by construction.
+/// This exists because `save()` dispatches on the file extension and would
+/// happily write a lossy AVIF (or a format this build cannot read back) without
+/// a word of warning.
+///
+/// The allowed set is deliberately small. It was derived by testing, not from
+/// the format list: `qoi`, `gif`, `ico` and `hdr` all reject the `L8` colour
+/// type that a mask is, and `tga` is write-only here (no magic-byte sniffing),
+/// so every one of those fails either at write time or at read-back.
+fn save_mask(mask: &image::GrayImage, path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    use image::ImageFormat;
+
+    const ALLOWED: [&str; 4] = ["png", "bmp", "tiff", "pnm"];
+
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if !extension.is_empty() && !ALLOWED.contains(&extension.as_str()) {
+        let reason = match ImageFormat::from_extension(&extension) {
+            Some(ImageFormat::Jpeg) => "it is lossy, but a mask is two discrete values per pixel",
+            Some(ImageFormat::Tga) | Some(ImageFormat::Avif) => {
+                "this build can write it but cannot read it back"
+            }
+            Some(_) => "its encoder does not support the single-channel (L8) colour type of a mask",
+            None => "the extension is not a recognised image format",
+        };
+        return Err(format!(
+            "refusing to write the mask as .{extension}: {reason}. \
+             Use one of: png, bmp, tiff, pnm."
+        )
+        .into());
+    }
+
+    mask.save(path)?;
+    Ok(())
 }
 
 /// Serialise the result and print the optional timing summary.
@@ -186,4 +234,39 @@ fn fmt_ms(value: Option<f64>) -> String {
     value
         .map(|v| format!("{v:.2}"))
         .unwrap_or_else(|| "n/a".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blank_mask() -> image::GrayImage {
+        image::GrayImage::from_pixel(8, 8, image::Luma([255u8]))
+    }
+
+    #[test]
+    fn mask_writes_lossless_formats() {
+        for ext in ["png", "bmp", "tiff", "pnm"] {
+            let path = std::env::temp_dir().join(format!("img2cycle_mask_ok.{ext}"));
+            let _ = std::fs::remove_file(&path);
+            save_mask(&blank_mask(), &path)
+                .unwrap_or_else(|e| panic!("{ext} should be writable: {e}"));
+            assert!(path.exists(), "{ext} produced no file");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn mask_rejects_formats_that_cannot_hold_a_binary_mask() {
+        // jpg is lossy; qoi/gif/ico/hdr reject L8; tga/avif are write-only.
+        for ext in ["jpg", "qoi", "gif", "ico", "hdr", "tga", "avif"] {
+            let path = std::env::temp_dir().join(format!("img2cycle_mask_bad.{ext}"));
+            let _ = std::fs::remove_file(&path);
+            let err = save_mask(&blank_mask(), &path)
+                .expect_err(&format!(".{ext} must be rejected"))
+                .to_string();
+            assert!(err.starts_with("refusing to write"), "{ext}: {err}");
+            assert!(!path.exists(), "{ext} must not produce a file");
+        }
+    }
 }

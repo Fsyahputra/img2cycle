@@ -127,9 +127,10 @@ The `.2.34` suffix is the trick: Zig links normally but refuses newer glibc
 symbols. `cargo-lambda` uses this same mechanism by default.
 
 Verified result: highest required glibc went from **2.44 to 2.34**, zero symbols
-≥ 2.35, binary 27.1 MiB for the CLI (24.8 MiB for the `bootstrap` handler, which
-drops `clap`), and both the Otsu (11.6 ms) and face (14 ms pipeline, 12 parts)
-paths run correctly. Cold build 8m31, incremental afterwards.
+≥ 2.35, binary 27.1 MiB for the CLI (23.5 MiB now that the AVIF encoder is
+gone; 24.2 MiB for the `bootstrap` handler, which drops `clap`), and both the
+Otsu (11.6 ms) and face (14 ms pipeline, 12 parts) paths run correctly. Cold
+build 8m31, incremental afterwards.
 
 The runtime test above only proves the code works — it ran on this host, which
 has glibc 2.44. Lambda compatibility comes from the symbol table; that is what
@@ -160,8 +161,8 @@ be pinned), and `-C target-feature=+crt-static` (breaks proc-macro crates, and
 - Lambda runtime: **`provided.al2023` only** — `provided.al2` reached EOL on
   30 Jun 2026. `provided.al2023` deprecates 30 Jun 2029.
 - Lambda packaging: **zip 50 MB via console / 250 MB unzipped via S3**;
-  container images up to 10 GB. Measured full payload (`bootstrap` 24.8 MiB +
-  face model 50.2 MiB + u2netp 4.4 MiB) = **79.3 MiB unzipped / 60.0 MiB
+  container images up to 10 GB. Measured full payload (`bootstrap` 24.2 MiB +
+  face model 50.2 MiB + u2netp 4.4 MiB) = **78.7 MiB unzipped / 59.9 MiB
   zipped**, so a zip fits — but only via S3. The console caps uploads at 50 MB.
 - Lambda limits: memory 128 MB–10 GB (2 GB gives ~1 vCPU); `/tmp` 512 MB–10 GB;
   buffered response capped at 6 MB. Our full output is 830 KiB for all terms,
@@ -186,12 +187,16 @@ examples from memory.
 
 - **Never add `include_bytes!` for a model.** Models load at runtime; that is
   an invariant of `img2cycle-segment`, not a packaging detail.
-- **AVIF is write-only in this codebase.** `image`'s `avif` feature (on by
-  default) provides the *encoder*; the decoder lives behind `avif-native`
-  (`dav1d`), which is not enabled. So `--mask out.avif` writes a **lossy**
-  AVIF (quality 80) of a binary mask that nothing here can read back
-  (`image format Avif is not supported`). Do not treat AVIF input as
-  supported. See `docs/deployment.md`.
+- **`image` is declared once, in `[workspace.dependencies]`, with explicit
+  formats.** Never add a bare `image = "0.25"` to a crate: image features are
+  additive across the workspace, so one crate using defaults drags the AVIF
+  encoder (`ravif` → `rav1e`) into every binary. AVIF is deliberately absent —
+  `image` can write it there but cannot read it back (the decoder is a
+  different feature, `avif-native`/`dav1d`).
+- **`--mask` is restricted to png/bmp/tiff/pnm** via `save_mask`. The set was
+  derived by testing: `jpg` is lossy, `avif`/`tga` are write-only, and
+  `qoi`/`gif`/`ico`/`hdr` reject the `L8` colour type a mask is. Do not widen
+  it without testing read-back.
 - `img2cycle-core` must never depend on `tract-onnx` or know what a face is.
   It receives a `LabeledMask` (one class index per pixel) plus `(label,
   classes)` groups. Face knowledge lives in `img2cycle-segment`.
