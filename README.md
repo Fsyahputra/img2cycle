@@ -20,6 +20,24 @@ image bytes ──▶ segment largest foreground (Otsu + connected components)
 | `img2cycle-segment` | Optional ONNX models: saliency (u2netp) and face parsing (BiSeNet). Loaded at runtime, never bundled. |
 | `img2cycle-lambda` | AWS Lambda handler: `bootstrap` binary, same JSON contract. Model cached per execution environment. |
 
+There is also a TypeScript client, [`sdk/ts`](sdk/ts), published to GitHub
+Packages as `@fsyahputra/img2cycle-sdk`. It calls a deployed Lambda and
+returns **screen coordinates** — paths, rings, pen positions — so the caller
+only does styling:
+
+```ts
+import { Img2Cycle } from "@fsyahputra/img2cycle-sdk";
+
+const scene = await new Img2Cycle({ url, token }).scene(bytes, {
+  viewport: { width: 800, height: 600 },
+  mode: "face",
+});
+for (const part of scene.parts) ctx.fill(new Path2D(part.svgPath));
+```
+
+See [`sdk/ts/README.md`](sdk/ts/README.md) for installation (the registry needs
+declaring) and the full option list.
+
 ## Reconstruction contract
 
 Every contour becomes a chain of terms evaluated with one shared clock:
