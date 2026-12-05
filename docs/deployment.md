@@ -78,7 +78,7 @@ newer than glibc 2.34.
 | Would start on AL2023 | no | **yes** |
 | Otsu path runs | yes (on this host only) | yes, 11.6 ms |
 | Face path runs | yes (on this host only) | yes, 14 ms pipeline, 12 parts |
-| Binary size | 20.0 MiB | 27.1 MiB |
+| Binary size | 20.0 MiB | 27.1 MiB (CLI; `bootstrap` is 24.8) |
 | Cold build time | — | 8m31 (incremental afterwards) |
 
 Both binaries were tested on this machine, which has glibc 2.44 — so "runs"
@@ -106,31 +106,120 @@ objdump -T target/x86_64-unknown-linux-gnu/release/img2cycle \
 > produce a binary that will not start on Lambda.
 
 
+## The handler (written, tested locally)
+
+`crates/img2cycle-lambda/` is a custom-runtime handler: the binary is named
+`bootstrap`, depends on `img2cycle-core` + `img2cycle-segment` (not the CLI),
+and speaks `lambda_runtime` 1.x (`service_fn` + `LambdaEvent` +
+`lambda_runtime::run`).
+
+**Event** — only `image_base64` is required:
+
+```json
+{
+  "image_base64": "…",
+  "mode": "otsu | segment | face",
+  "top": 64,
+  "threshold": 200,
+  "points": 1024,
+  "eps": 0.0,
+  "parts_main": false
+}
+```
+
+`image_base64` tolerates a `data:` URL prefix and the newlines the `base64`
+CLI inserts. Responses are the same version-2 epicycle JSON the CLI emits, so
+there is one contract everywhere.
+
+**Model caching.** `OnceLock<Arc<FaceParser>>`, populated on first *successful*
+load — only successes are stored. A missing file already fails fast because
+`from_path` stats it first, whereas caching a transient failure would leave a
+warm environment permanently broken after an otherwise healthy deploy.
+`tract`'s `Runnable` is `Send + Sync`, so one parser is shared across the
+runtime's worker threads. `face` and `segment` load their model lazily; `otsu`
+never touches a model.
+
+**CPU work runs on `spawn_blocking`.** Inference is ~500 ms of synchronous
+SIMD; leaving it on a Tokio worker would stall the runtime handle.
+
+**Model paths** resolve in this order: `IMG2CYCLE_FACE_MODEL` /
+`IMG2CYCLE_SEGMENT_MODEL` env override, then `/var/task/models/…` (deployed),
+then repo-relative `models/…` (local runs and tests).
+
+### Local verification
+
+Unit tests in the crate (6) cover decoding, the v2 contract, `top`
+truncation, data-URL tolerance, and the face path. Beyond those,
+`tools/test_lambda_local.py` runs the **shipping binary** against a fake
+Runtime API — the only local check that proves `bootstrap` actually speaks the
+Lambda protocol:
+
+```sh
+./tools/build_lambda.sh                      # produces target/lambda/img2cycle-lambda.zip
+python3 tools/test_lambda_local.py --mode otsu
+python3 tools/test_lambda_local.py --mode face
+```
+
+It asserts the success path posts to `/invocation/{id}/response`, and that an
+invalid payload posts a Lambda-shaped error to `/invocation/{id}/error` instead
+of a response.
+
 ## Deployment plan
 
 **Package: zip, not container image.** This changed once cross-compiling was
-solved. Measured: the `zigbuild .2.34` binary is 27.1 MiB and the pruned face
-model is 50.2 MiB, so the payload is **77.3 MiB uncompressed / 57.0 MiB
-zipped**. That is under the **250 MB unzipped** zip limit (upload via S3; the
-console limit is 50 MB). A container image allows 10 GB but adds an ECR
-round-trip for no benefit here. Keep Docker/ECR as the fallback if the payload
-ever outgrows the zip limit.
+solved. Measured: the `bootstrap` binary is **24.8 MiB** (smaller than the
+27.1 MiB CLI — no `clap`), the pruned face model is 50.2 MiB and u2netp 4.4 MiB,
+so the full payload is **79.3 MiB uncompressed / 60.0 MiB zipped**. That is
+under the **250 MB unzipped** zip limit (upload via S3; the console limit is
+50 MB). A container image allows 10 GB but adds an ECR round-trip for no
+benefit here. Keep Docker/ECR as the fallback if the payload ever outgrows the
+zip limit.
 
-1. **Handler crate** — `img2cycle-lambda`, custom runtime `provided.al2023`,
-   binary named `bootstrap`. Depends on `img2cycle-core` and
-   `img2cycle-segment`, not the CLI.
-2. **Runtime versions** — `lambda_runtime = "1"` (currently 1.5.0, MSRV 1.84).
-   The 1.x API is `service_fn` + `LambdaEvent` + `lambda_runtime::run`, not the
-   0.x `handler` shape.
-3. **Event** — `{ image_base64, mode: "otsu"|"segment"|"face", top?, threshold? }`.
-   Base64 keeps it a single function with no S3 SDK dependency, and buffered
-   responses cap at 6 MB. Skip `aws-sdk-s3` until an S3 key input is actually
-   needed — it is hundreds of KB of cold start for nothing.
-4. **Model** — `OnceCell<FaceParser>` initialised lazily in the handler,
-   reading `models/bisenet_resnet18_main.onnx` from `/var/task/`. Pay the
-   86–243 ms parse once per execution environment, not per request.
-5. **Measure** — deploy with `--memory-size 2000`, then read cold vs warm from
-   CloudWatch before settling the memory size.
+1. **Build** — `./tools/build_lambda.sh`. It zigbuilds with the glibc pin,
+   refuses to package an artifact that requires anything newer than
+   `GLIBC_2.34`, then zips `bootstrap` + `models/`.
+2. **Runtime** — `provided.al2023`, `--memory-size 2000` (about 1 vCPU).
+   Below 512 MB the face path is at risk: BiSeNet peaks around 163 MiB.
+3. **Upload** — via S3, because the console caps zips at 50 MB and ours is
+   60.0 MiB.
+4. **Measure** — compare cold vs warm in CloudWatch. Cold includes the model
+   parse (logged as `face model loaded (cold)` with its duration); warm should
+   be inference plus contour work only.
+
+### Measured locally (this machine, powersave governor — trust ratios)
+
+One process, three invocations, so the model cache is exercised:
+
+| Mode | Cold | Warm | Parts |
+| --- | --- | --- | --- |
+| `otsu` | 11.6 ms | 8.7 / 9.0 ms | 1 |
+| `face` | 466 ms (77–112 ms of it is the model parse) | 385 / 387 ms | 12 |
+| `segment` | 918 ms (104 ms parse) | 813 / 815 ms | 1 |
+
+`face` is the one to watch: the model parse is ~20% of the cold cost and zero
+of the warm cost, which is exactly what the `OnceLock` is for.
+
+### Known dead weight: the AV1 encoder
+
+`image`'s default features include `avif`, which pulls **`ravif` → `rav1e`** —
+a full AV1 *encoder* — into every binary. img2cycle only ever *decodes*, and
+`image` cannot decode AVIF at all without the `dav1d`/`avif-native` feature.
+`strings` finds 38 `rav1e`/`ravif` markers in the shipped CLI binary. This is
+pure cost: compile time and code size for a path that never runs.
+
+Fixing it properly means listing formats explicitly instead of using default
+features, in **all three** of core, segment and lambda, because features are
+additive across a workspace:
+
+```toml
+image = { version = "0.25", default-features = false,
+          features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
+```
+
+Not done yet: it touches three manifests and changes what every binary accepts,
+so it should be its own measured change (binary size before/after plus the
+whole test suite) rather than riding along with the Lambda work.
+
 
 ## Runtime facts to check before writing code
 

@@ -1,5 +1,10 @@
 [workspace]
-members = ["crates/img2cycle-core", "crates/img2cycle-cli", "crates/img2cycle-segment"]
+members = [
+    "crates/img2cycle-core",
+    "crates/img2cycle-cli",
+    "crates/img2cycle-segment",
+    "crates/img2cycle-lambda",
+]
 resolver = "2"
 
 [workspace.package]

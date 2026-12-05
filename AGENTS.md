@@ -127,8 +127,9 @@ The `.2.34` suffix is the trick: Zig links normally but refuses newer glibc
 symbols. `cargo-lambda` uses this same mechanism by default.
 
 Verified result: highest required glibc went from **2.44 to 2.34**, zero symbols
-≥ 2.35, binary 27.1 MiB, and both the Otsu (11.6 ms) and face (14 ms pipeline,
-12 parts) paths run correctly. Cold build 8m31, incremental afterwards.
+≥ 2.35, binary 27.1 MiB for the CLI (24.8 MiB for the `bootstrap` handler, which
+drops `clap`), and both the Otsu (11.6 ms) and face (14 ms pipeline, 12 parts)
+paths run correctly. Cold build 8m31, incremental afterwards.
 
 The runtime test above only proves the code works — it ran on this host, which
 has glibc 2.44. Lambda compatibility comes from the symbol table; that is what
@@ -159,9 +160,9 @@ be pinned), and `-C target-feature=+crt-static` (breaks proc-macro crates, and
 - Lambda runtime: **`provided.al2023` only** — `provided.al2` reached EOL on
   30 Jun 2026. `provided.al2023` deprecates 30 Jun 2029.
 - Lambda packaging: **zip 50 MB via console / 250 MB unzipped via S3**;
-  container images up to 10 GB. Measured payload: 27.1 MiB binary + 50.2 MiB
-  model = **77.3 MiB unzipped / 57.0 MiB zipped**, so a zip fits. Upload via
-  S3 because the console caps at 50 MB.
+  container images up to 10 GB. Measured full payload (`bootstrap` 24.8 MiB +
+  face model 50.2 MiB + u2netp 4.4 MiB) = **79.3 MiB unzipped / 60.0 MiB
+  zipped**, so a zip fits — but only via S3. The console caps uploads at 50 MB.
 - Lambda limits: memory 128 MB–10 GB (2 GB gives ~1 vCPU); `/tmp` 512 MB–10 GB;
   buffered response capped at 6 MB. Our full output is 830 KiB for all terms,
   or 54 KiB with `--top 64`.
@@ -199,6 +200,39 @@ examples from memory.
 - Render contract:
   `screen = viewport_origin + (z * transform.scale + transform.offset) * viewport_size`
   where `offset` is `0..1` image space with y down.
+
+## Lambda handler gotchas
+
+- The crate is `crates/img2cycle-lambda`, binary name **`bootstrap`** (custom
+  runtimes look for that exact file). It depends on core + segment, never the
+  CLI.
+- **`lambda_runtime` 1.x API**: `service_fn` + `LambdaEvent` + `run`.
+  `handler_fn` is deprecated, and the 0.x handler shape is gone.
+- **`service_fn` takes an `FnMut` returning a future**, not an `async fn`
+  directly. `async fn handler(e: LambdaEvent<T>) -> Result<T, Error>` works
+  because it already returns a future.
+- **Model caching is `OnceLock<Arc<T>>`, storing only successful loads.** A
+  failed load is *not* cached: `from_path` stats the file first, so the common
+  "model missing" case already fails in microseconds, while caching a transient
+  failure would poison a warm environment permanently. `tract`'s `Runnable` is
+  `Send + Sync`, so an `Arc` is safe to share across worker threads.
+- **Inference goes on `spawn_blocking`.** It is ~500 ms of synchronous SIMD;
+  running it inline would stall the Tokio runtime.
+- Model paths resolve as: env override (`IMG2CYCLE_FACE_MODEL` /
+  `IMG2CYCLE_SEGMENT_MODEL`), then `/var/task/models/…`, then `models/…`.
+- Cargo runs tests with the CWD set to the crate directory. Tests must build
+  fixture paths from `env!("CARGO_MANIFEST_DIR")`, not `models/…`.
+- **Unit tests do not prove the binary speaks Lambda.** Use
+  `tools/test_lambda_local.py`, which runs the real `bootstrap` against a fake
+  Runtime API on `AWS_LAMBDA_RUNTIME_API`. It checks the success path posts to
+  `/invocation/{id}/response` and failures post to `/invocation/{id}/error`.
+- `AWS_LAMBDA_FUNCTION_NAME`, `AWS_LAMBDA_FUNCTION_MEMORY_SIZE`,
+  `AWS_LAMBDA_FUNCTION_VERSION`, `AWS_LAMBDA_LOG_STREAM_NAME` and
+  `AWS_LAMBDA_LOG_GROUP_NAME` must all be set or `Config::from_env` panics. The
+  harness sets them; a bare `./bootstrap` from a shell will not work.
+- `tools/build_lambda.sh` is the only supported way to produce the artifact: it
+  pins glibc to 2.34, refuses to package an artifact requiring anything newer,
+  and zips `bootstrap` + `models/` for S3 upload.
 
 ## TUI gotchas
 

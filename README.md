@@ -18,6 +18,7 @@ image bytes ──▶ segment largest foreground (Otsu + connected components)
 | `img2cycle-core` | The library: segmentation, contour extraction, FFT/epicycle model. No CLI, no styling. |
 | `img2cycle-cli`  | Thin binary: image → JSON. |
 | `img2cycle-segment` | Optional ONNX models: saliency (u2netp) and face parsing (BiSeNet). Loaded at runtime, never bundled. |
+| `img2cycle-lambda` | AWS Lambda handler: `bootstrap` binary, same JSON contract. Model cached per execution environment. |
 
 ## Reconstruction contract
 
