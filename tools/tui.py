@@ -481,10 +481,10 @@ class State:
         self.msk_key: tuple[int, int, int] | None = None
 
     def epicycle_views(
-        self, data: dict, cols: int, rows: int, zoom: float
+        self, data: dict, data_id: int, cols: int, rows: int, zoom: float
     ) -> list[EpicycleView]:
         """Sampled paths for the current result, reused across frames."""
-        key = (self.data_id, cols, rows, round(zoom, 4))
+        key = (data_id, cols, rows, round(zoom, 4))
         if self.epi_views_key != key:
             self.epi_views = build_views(data["epicycles"], cols, rows, zoom)
             self.epi_views_key = key
@@ -855,6 +855,7 @@ def render_once(state: State, console: Console, opts: argparse.Namespace) -> Gro
 
     with state.lock:
         data = state.data
+        data_id = state.data_id
         mask = state.mask
         captured = state.captured_small
         analyzed_id = state.analyzed_id
@@ -881,7 +882,7 @@ def render_once(state: State, console: Console, opts: argparse.Namespace) -> Gro
 
     if data and data.get("epicycles"):
         cols = max(1, widths[2] - 4)
-        views = state.epicycle_views(data, cols, pane_rows, state.zoom)
+        views = state.epicycle_views(data, data_id, cols, pane_rows, state.zoom)
         res = render_multi(
             data["epicycles"], cols, pane_rows, state.t, state.show_circles,
             zoom=state.zoom, views=views,

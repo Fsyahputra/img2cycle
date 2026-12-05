@@ -4,9 +4,17 @@
 //! One invocation is one image; the response is the same version-2 epicycle
 //! JSON the CLI emits, so consumers see a single contract everywhere.
 //!
-//! ```json
-//! { "image_base64": "...", "mode": "face", "top": 64 }
-//! ```
+//! Two shapes are accepted, distinguished by the event itself:
+//!
+//! - **Direct invocation** (`aws lambda invoke`, any AWS SDK) — the payload is
+//!   the request JSON directly:
+//!   ```json
+//!   { "image_base64": "...", "mode": "face", "top": 64 }
+//!   ```
+//! - **Function URL** (payload format 2.0) — the request JSON sits in `body`,
+//!   and the reply is an HTTP response with a real status code. A shared
+//!   secret, when `IMG2CYCLE_TOKEN` is set, must arrive in the
+//!   `x-img2cycle-token` header.
 //!
 //! # Why the model is cached, not loaded per request
 //!
@@ -28,7 +36,7 @@ use img2cycle_core::{EpicycleSet, PipelineOptions};
 use img2cycle_segment::face::FaceParser;
 use img2cycle_segment::Segmenter;
 use lambda_runtime::{service_fn, LambdaEvent};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Where the models live when the code is deployed. `/var/task` is the Lambda
 /// task root; locally the same relative path works from the repo root.
@@ -58,6 +66,8 @@ enum Failure {
     NoForeground,
     /// The face/saliency model is missing or failed to load.
     ModelUnavailable(String),
+    /// The shared secret was missing or wrong (Function URL deployments).
+    Unauthorized,
     /// Anything else from the pipeline.
     Pipeline(String),
 }
@@ -68,6 +78,9 @@ impl std::fmt::Display for Failure {
             Failure::InvalidInput(msg) => write!(f, "{msg}"),
             Failure::NoForeground => write!(f, "no foreground object found in the image"),
             Failure::ModelUnavailable(msg) => write!(f, "{msg}"),
+            Failure::Unauthorized => {
+                write!(f, "missing or invalid x-img2cycle-token header")
+            }
             Failure::Pipeline(msg) => write!(f, "{msg}"),
         }
     }
@@ -81,6 +94,7 @@ impl From<Failure> for lambda_runtime::Diagnostic {
             Failure::InvalidInput(_) => "InvalidInput",
             Failure::NoForeground => "NoForeground",
             Failure::ModelUnavailable(_) => "ModelUnavailable",
+            Failure::Unauthorized => "Unauthorized",
             Failure::Pipeline(_) => "PipelineError",
         };
         lambda_runtime::Diagnostic {
@@ -100,7 +114,7 @@ fn pipeline_failure(err: img2cycle_core::Error) -> Failure {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum Mode {
     /// Otsu + largest connected component. No model, ~14 MiB peak.
@@ -147,41 +161,234 @@ async fn main() -> Result<(), lambda_runtime::Error> {
     lambda_runtime::run(service_fn(handler)).await
 }
 
-/// Thin async shell: destructure the event, log the outcome, hand the CPU work
-/// to a blocking thread so a 500 ms inference never sits on a runtime worker.
-async fn handler(event: LambdaEvent<Request>) -> Result<EpicycleSet, Failure> {
-    let (request, context) = event.into_parts();
-    let started = Instant::now();
-    let mode = request.mode;
+/// HTTP response in the shape a Function URL expects back.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FunctionUrlResponse {
+    status_code: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    headers: Option<std::collections::HashMap<String, String>>,
+    body: String,
+    is_base64_encoded: bool,
+}
 
-    let result = tokio::task::spawn_blocking(move || process(request)).await;
+fn json_headers() -> std::collections::HashMap<String, String> {
+    let mut headers = std::collections::HashMap::new();
+    headers.insert("content-type".to_string(), "application/json".to_string());
+    headers
+}
 
-    match &result {
-        Ok(Ok(set)) => tracing::info!(
-            request_id = %context.request_id,
-            mode = ?mode,
-            parts = set.epicycles.len(),
-            ms = started.elapsed().as_secs_f64() * 1000.0,
-            "ok"
-        ),
-        Ok(Err(err)) => tracing::warn!(
-            request_id = %context.request_id,
-            mode = ?mode,
-            error = %err,
-            ms = started.elapsed().as_secs_f64() * 1000.0,
-            "failed"
-        ),
-        Err(join) => tracing::error!(
-            request_id = %context.request_id,
-            mode = ?mode,
-            error = %join,
-            "worker panicked"
-        ),
+/// Header-only view used for the token check, so both invocation styles can be
+/// authorised before any parsing work happens.
+fn headers_of(value: &serde_json::Value) -> std::collections::HashMap<String, String> {
+    value
+        .get("headers")
+        .and_then(|h| serde_json::from_value(h.clone()).ok())
+        .unwrap_or_default()
+}
+
+/// Shared secret check. Returns `Err` when a token is configured and does not
+/// match, or is missing entirely.
+///
+/// This is a filter, not real authentication: anyone who learns the URL and the
+/// token can call it. It exists so a deployed demo is not trivially found and
+/// billed against, and it is documented as such.
+fn check_token(headers: &std::collections::HashMap<String, String>) -> Result<(), Failure> {
+    let Ok(expected) = std::env::var("IMG2CYCLE_TOKEN") else {
+        return Ok(()); // no token configured: open (matches AuthType NONE)
+    };
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let provided = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-img2cycle-token"))
+        .map(|(_, v)| v.as_str());
+    match provided {
+        Some(value) if constant_time_eq(value.as_bytes(), expected.as_bytes()) => Ok(()),
+        _ => Err(Failure::Unauthorized),
+    }
+}
+
+/// Compare without an early exit, so timing does not reveal the length of the
+/// matching prefix. The inputs here are short, but this is cheap to do right.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Pull the request JSON out of either invocation style.
+fn request_from_event(value: &serde_json::Value) -> Result<Request, Failure> {
+    // Function URL: the request lives in `body` (base64 or plain).
+    if let Some(body) = value.get("body").and_then(|b| b.as_str()) {
+        let raw = if value
+            .get("isBase64Encoded")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+        {
+            base64::engine::general_purpose::STANDARD
+                .decode(body)
+                .map_err(|e| Failure::InvalidInput(format!("body is not valid base64: {e}")))?
+        } else {
+            body.as_bytes().to_vec()
+        };
+        return serde_json::from_slice::<Request>(&raw)
+            .map_err(|e| Failure::InvalidInput(format!("body is not a valid request: {e}")));
     }
 
-    match result {
-        Ok(inner) => inner,
-        Err(join) => Err(Failure::Pipeline(format!("pipeline task failed: {join}"))),
+    // Direct invocation: the event *is* the request.
+    serde_json::from_value::<Request>(value.clone())
+        .map_err(|e| Failure::InvalidInput(format!("event is not a valid request: {e}")))
+}
+
+/// Thin async shell: destructure the event, log the outcome, hand the CPU work
+/// to a blocking thread so a 500 ms inference never sits on a runtime worker.
+///
+/// Returns `serde_json::Value` because the reply shape depends on the caller:
+/// a Function URL wants an HTTP envelope, a direct invocation wants bare JSON.
+async fn handler(event: LambdaEvent<serde_json::Value>) -> Result<serde_json::Value, Failure> {
+    let (value, context) = event.into_parts();
+    let started = Instant::now();
+    let via_url = value.get("body").is_some();
+
+    let headers = headers_of(&value);
+    if let Err(err) = check_token(&headers) {
+        tracing::warn!(
+            request_id = %context.request_id,
+            "rejected: missing or wrong token"
+        );
+        return respond(Err(err), via_url);
+    }
+
+    let request = match request_from_event(&value) {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::warn!(request_id = %context.request_id, error = %err, "bad request");
+            return respond(Err(err), via_url);
+        }
+    };
+
+    let mode = request.mode;
+    // Move the work off the runtime worker: inference is ~500 ms of SIMD.
+    match tokio::task::spawn_blocking(move || process(request)).await {
+        Ok(Ok(set)) => {
+            tracing::info!(
+                request_id = %context.request_id,
+                mode = ?mode,
+                parts = set.epicycles.len(),
+                ms = started.elapsed().as_secs_f64() * 1000.0,
+                "ok"
+            );
+            respond(Ok(set), via_url)
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                request_id = %context.request_id,
+                mode = ?mode,
+                error = %err,
+                ms = started.elapsed().as_secs_f64() * 1000.0,
+                "failed"
+            );
+            respond(Err(err), via_url)
+        }
+        Err(join) => {
+            tracing::error!(request_id = %context.request_id, error = %join, "worker panicked");
+            respond(
+                Err(Failure::Pipeline(format!("pipeline task failed: {join}"))),
+                via_url,
+            )
+        }
+    }
+}
+
+/// Shape the outcome for the caller.
+///
+/// A Function URL must return an envelope, including for errors — an HTTP
+/// client needs a status code, and returning `Err` there would surface as a
+/// generic 502 instead of a useful 400/401/422.
+///
+/// A direct invocation (`aws lambda invoke`, any SDK) must instead return
+/// `Err(Failure)`, because that is what makes Lambda mark the invocation as
+/// failed: the runtime then posts `errorType`/`errorMessage` to
+/// `/invocation/{id}/error` and sets `FunctionError`. Wrapping it in `Ok`
+/// would report success with an error object inside, which callers ignore.
+fn respond(result: Result<EpicycleSet, Failure>, via_url: bool) -> Result<serde_json::Value, Failure> {
+    if via_url {
+        Ok(reply(result, true))
+    } else {
+        result.map(|set| reply(Ok(set), false))
+    }
+}
+
+/// Build the reply in the shape the caller expects.
+///
+/// A Function URL needs `{statusCode, headers, body}`; a direct invocation must
+/// return the bare object, because that is what `aws lambda invoke` writes to
+/// its output file and what SDK callers deserialise.
+///
+/// Errors become an HTTP status *and* the `errorType`/`errorMessage` body, so a
+/// browser caller sees a real 4xx/5xx instead of a 200 with an error inside.
+fn reply(result: Result<EpicycleSet, Failure>, via_url: bool) -> serde_json::Value {
+    if !via_url {
+        // Direct invocation: bare JSON. For errors this matches the shape the
+        // runtime would have produced, so existing callers keep working.
+        return match result {
+            Ok(set) => serde_json::to_value(&set).unwrap_or_else(|e| error_body(&Failure::Pipeline(
+                format!("cannot serialise result: {e}"),
+            ))),
+            Err(err) => error_body(&err),
+        };
+    }
+
+    let (status, body) = match result {
+        Ok(set) => (
+            200u16,
+            serde_json::to_string(&set).unwrap_or_else(|e| {
+                format!("{{\"errorType\":\"PipelineError\",\"errorMessage\":\"{e}\"}}")
+            }),
+        ),
+        Err(err) => (diagnostic_status(&err), serde_json::to_string(&error_body(&err)).unwrap_or_default()),
+    };
+
+    serde_json::to_value(FunctionUrlResponse {
+        status_code: status,
+        headers: Some(json_headers()),
+        body,
+        is_base64_encoded: false,
+    })
+    .unwrap_or_default()
+}
+
+/// `{ "errorType": ..., "errorMessage": ... }` for a failure.
+fn error_body(failure: &Failure) -> serde_json::Value {
+    let diagnostic = lambda_runtime::Diagnostic::from(match failure {
+        Failure::InvalidInput(m) => Failure::InvalidInput(m.clone()),
+        Failure::NoForeground => Failure::NoForeground,
+        Failure::ModelUnavailable(m) => Failure::ModelUnavailable(m.clone()),
+        Failure::Unauthorized => Failure::Unauthorized,
+        Failure::Pipeline(m) => Failure::Pipeline(m.clone()),
+    });
+    serde_json::json!({
+        "errorType": diagnostic.error_type,
+        "errorMessage": diagnostic.error_message,
+    })
+}
+
+/// HTTP status for a failure taxonomy. Keeps "your request was wrong" (4xx)
+/// distinct from "the service is broken" (5xx) for browser callers.
+fn diagnostic_status(failure: &Failure) -> u16 {
+    match failure {
+        Failure::InvalidInput(_) => 400,
+        Failure::Unauthorized => 401,
+        Failure::NoForeground => 422,
+        Failure::ModelUnavailable(_) => 503,
+        Failure::Pipeline(_) => 500,
     }
 }
 
@@ -450,5 +657,129 @@ mod tests {
         assert!(set.epicycles.len() >= 5, "got {}", set.epicycles.len());
         assert!(set.epicycles.iter().all(|e| e.label.is_some()));
         assert!(set.epicycles.iter().all(|e| e.terms.len() <= 64));
+    }
+
+    // --- invocation-shape handling ---------------------------------------
+
+    fn request_json(mode: Mode) -> String {
+        serde_json::json!({
+            "image_base64": base64::engine::general_purpose::STANDARD.encode(sample_png()),
+            "mode": mode,
+            "top": 8,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn direct_invocation_payload_is_the_request_itself() {
+        let value: serde_json::Value = serde_json::from_str(&request_json(Mode::Otsu)).unwrap();
+        let request = request_from_event(&value).expect("direct payload parses");
+        assert_eq!(request.mode, Mode::Otsu);
+        assert_eq!(request.top, Some(8));
+    }
+
+    #[test]
+    fn function_url_payload_is_unwrapped_from_body() {
+        let value = serde_json::json!({
+            "version": "2.0",
+            "headers": {"x-img2cycle-token": "abc"},
+            "body": request_json(Mode::Otsu),
+            "isBase64Encoded": false,
+        });
+        let request = request_from_event(&value).expect("function url payload parses");
+        assert_eq!(request.mode, Mode::Otsu);
+    }
+
+    #[test]
+    fn function_url_body_may_be_base64_encoded() {
+        let body = base64::engine::general_purpose::STANDARD.encode(request_json(Mode::Otsu));
+        let value = serde_json::json!({
+            "headers": {},
+            "body": body,
+            "isBase64Encoded": true,
+        });
+        assert!(request_from_event(&value).is_ok());
+    }
+
+    #[test]
+    fn token_check_rejects_when_configured_and_wrong() {
+        // Clean up on drop so other tests are unaffected.
+        struct EnvGuard;
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                std::env::remove_var("IMG2CYCLE_TOKEN");
+            }
+        }
+        let _guard = EnvGuard;
+        std::env::set_var("IMG2CYCLE_TOKEN", "s3cret");
+
+        let mut wrong = std::collections::HashMap::new();
+        wrong.insert("x-img2cycle-token".to_string(), "nope".to_string());
+        assert!(matches!(check_token(&wrong), Err(Failure::Unauthorized)));
+
+        let mut missing = std::collections::HashMap::new();
+        missing.insert("content-type".to_string(), "application/json".to_string());
+        assert!(matches!(check_token(&missing), Err(Failure::Unauthorized)));
+
+        let mut right = std::collections::HashMap::new();
+        right.insert("X-Img2Cycle-Token".to_string(), "s3cret".to_string());
+        assert!(check_token(&right).is_ok(), "header lookup must be case-insensitive");
+
+        std::env::remove_var("IMG2CYCLE_TOKEN");
+        assert!(check_token(&missing).is_ok(), "no token configured means open");
+    }
+
+    #[test]
+    fn constant_time_eq_matches_std_behaviour() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"ab"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn function_url_reply_is_an_http_envelope() {
+        let set = process(request(Mode::Otsu, Some(4))).expect("pipeline");
+        let value = reply(Ok(set), true);
+        assert_eq!(value["statusCode"], 200);
+        assert_eq!(value["isBase64Encoded"], false);
+        // body is the version-2 contract, as a string
+        let body: serde_json::Value =
+            serde_json::from_str(value["body"].as_str().expect("body is a string")).unwrap();
+        assert_eq!(body["version"], 2);
+    }
+
+    #[test]
+    fn function_url_reply_maps_failures_to_status_codes() {
+        let bad = reply(Err(Failure::InvalidInput("nope".into())), true);
+        assert_eq!(bad["statusCode"], 400);
+
+        let unauth = reply(Err(Failure::Unauthorized), true);
+        assert_eq!(unauth["statusCode"], 401);
+
+        let empty = reply(Err(Failure::NoForeground), true);
+        assert_eq!(empty["statusCode"], 422);
+
+        let model = reply(Err(Failure::ModelUnavailable("gone".into())), true);
+        assert_eq!(model["statusCode"], 503);
+
+        // The body keeps errorType/errorMessage, so clients can branch on it.
+        let body: serde_json::Value =
+            serde_json::from_str(bad["body"].as_str().unwrap()).unwrap();
+        assert_eq!(body["errorType"], "InvalidInput");
+    }
+
+    #[test]
+    fn direct_invocation_reply_stays_bare_json() {
+        let set = process(request(Mode::Otsu, Some(4))).expect("pipeline");
+        let value = reply(Ok(set), false);
+        // No envelope: callers of `aws lambda invoke` get the object itself.
+        assert_eq!(value["version"], 2);
+        assert!(value.get("statusCode").is_none());
+        assert!(value.get("body").is_none());
+
+        let err = reply(Err(Failure::InvalidInput("nope".into())), false);
+        assert_eq!(err["errorType"], "InvalidInput");
+        assert!(err.get("statusCode").is_none());
     }
 }

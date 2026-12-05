@@ -226,6 +226,68 @@ The saving itself is small in absolute terms: at 1,000 face invocations/month,
 sizing, not the bill. Headroom above the 385 MB peak is 4×, which also absorbs
 larger input images.
 
+### HTTP access: a public Function URL with a shared secret
+
+The function serves two shapes from one handler, chosen by the event itself:
+
+| Caller | Request | Reply |
+| --- | --- | --- |
+| `aws lambda invoke`, any SDK | request JSON directly | bare JSON object |
+| Function URL | request JSON inside the HTTP `body` | `{statusCode, headers, body}` |
+
+URL: `https://n3msdgdtwb7zsmeipqvvbkqxqe0vnnhe.lambda-url.ap-southeast-2.on.aws/`,
+`AuthType: NONE`, `BUFFERED`, CORS allows `POST` from any origin.
+
+**A shared secret is required, not real authentication.** `IMG2CYCLE_TOKEN` is
+set in the function's environment; a request must send it in
+`x-img2cycle-token`. The comparison is constant-time. Anyone who learns both
+the URL and the token can call the function and spend the account's credits —
+this filters casual discovery, nothing more.
+
+Status codes are meaningful, so a browser or `curl` caller can tell what went
+wrong:
+
+| Situation | Status |
+| --- | --- |
+| success | 200 |
+| malformed request / undecodable image | 400 |
+| missing or wrong token | 401 |
+| no foreground found | 422 |
+| model missing or failed to load | 503 |
+
+Direct invocations keep Lambda's normal failure semantics: the handler returns
+`Err`, the runtime posts to `/invocation/{id}/error`, and `FunctionError` is
+set. An earlier revision wrapped errors in `Ok` for both paths, which made a
+failed direct invocation look like a 200 with an error object inside — the
+local harness caught it.
+
+**Two permissions are required for a public URL, and `CreateFunctionUrlConfig`
+does not add them.** Without both, every request returns
+`403 AccessDeniedException` before reaching the handler:
+
+```sh
+aws lambda add-permission --function-name img2cycle \
+  --statement-id FunctionURLAllowPublicAccess --action lambda:InvokeFunctionUrl \
+  --principal '*' --function-url-auth-type NONE
+
+aws lambda add-permission --function-name img2cycle \
+  --statement-id FunctionURLAllowPublicInvoke --action lambda:InvokeFunction \
+  --principal '*'
+```
+
+The second call must **not** pass `--function-url-auth-type`; AWS rejects it
+for `lambda:InvokeFunction` with `InvalidParameterValueException`.
+
+Measured over the internet from this machine, base64 in and JSON out:
+
+| Mode | Round trip | Output |
+| --- | --- | --- |
+| `otsu`, 32 terms | 1085 ms (cold) | 4.4 KiB |
+| `face`, 64 terms | 3987 ms (cold), 2494 ms (warm) | 97 KiB, 12 parts |
+
+The gap over Lambda's own duration is HTTP + base64 + the 20 KiB upload, so the
+196 KB request body is not the bottleneck; inference is.
+
 ### Correctness in AWS
 
 Output was compared against the local CLI for the same portrait: **12 parts,

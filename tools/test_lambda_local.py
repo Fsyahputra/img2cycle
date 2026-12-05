@@ -269,6 +269,11 @@ def main() -> int:
     parser.add_argument("--top", type=int, default=64)
     parser.add_argument("--image", type=Path, default=ROOT / "examples/out/source/portrait.jpg")
     parser.add_argument("--timeout", type=float, default=180.0)
+    parser.add_argument(
+        "--skip-url",
+        action="store_true",
+        help="skip the Function URL envelope checks",
+    )
     args = parser.parse_args()
 
     if not args.binary.exists():
@@ -331,6 +336,51 @@ def main() -> int:
             print(f"FAILED: model loaded {cold_loads} times, expected exactly 1")
     else:
         print("cache    : n/a (otsu uses no model)")
+
+    # --- Function URL shape -----------------------------------------------
+    # The deployed function serves both direct invocations and a Function URL.
+    # These checks prove the envelope and the status mapping without deploying.
+    if not args.skip_url:
+        print("\n== function url envelope")
+        inner = {
+            "image_base64": base64.b64encode(image).decode(),
+            "mode": args.mode,
+            "top": args.top,
+        }
+        envelope = {
+            "version": "2.0",
+            "routeKey": "$default",
+            "rawPath": "/",
+            "headers": {"content-type": "application/json"},
+            "body": json.dumps(inner),
+            "isBase64Encoded": False,
+        }
+        url_result = invoke(args.binary, [envelope], timeout=args.timeout)
+        url_body = describe(url_result["responses"][0]) if url_result["responses"] else None
+        if url_body and url_body.get("statusCode") == 200:
+            print("status   : 200")
+            inner_body = json.loads(url_body["body"])
+            print(f"version  : {inner_body.get('version')}  epicycles: {len(inner_body.get('epicycles', []))}")
+        else:
+            failures += 1
+            print("FAILED: function url envelope did not return statusCode 200")
+            if url_body:
+                print(json.dumps(url_body, indent=2)[:800])
+
+        # Bad input must produce a 4xx with the errorType/errorMessage body.
+        bad_env = dict(envelope)
+        bad_env["body"] = json.dumps({"image_base64": "!!! not base64"})
+        bad_result = invoke(args.binary, [bad_env], timeout=args.timeout)
+        bad_body = describe(bad_result["responses"][0]) if bad_result["responses"] else None
+        if bad_body and bad_body.get("statusCode") == 400:
+            inner_err = json.loads(bad_body["body"])
+            print(f"bad input: 400, errorType={inner_err.get('errorType')}")
+            assert inner_err.get("errorType") == "InvalidInput"
+        else:
+            failures += 1
+            print("FAILED: bad input did not map to 400")
+            if bad_body:
+                print(json.dumps(bad_body, indent=2)[:600])
 
     # --- error path --------------------------------------------------------
     print("\n== error case (invalid base64)")

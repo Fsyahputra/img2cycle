@@ -220,6 +220,22 @@ examples from memory.
   function `img2cycle`, **1536 MB**, `provided.al2023`, log retention 7 days.
   Measured there: `otsu` ~18 ms, `face` 1789 ms cold → 825 ms warm,
   `segment` 1655 ms warm. See `docs/deployment.md`.
+- **One handler, two shapes.** A direct invocation (`aws lambda invoke`, SDK)
+  puts the request JSON in the event and gets bare JSON back; a Function URL
+  puts it in `body` and needs a `{statusCode, headers, body}` envelope. Detect
+  with `event.get("body").is_some()`.
+- **Direct invocations must return `Err(Failure)` on failure**, not `Ok` with an
+  error object. Only `Err` makes the runtime post to `/invocation/{id}/error`
+  and set `FunctionError`; wrapping it in `Ok` reports a 200 "success" that
+  callers ignore. Function URL callers instead need the envelope so they get a
+  real 401/400/422. `respond()` splits the two; do not merge them.
+- **A public Function URL needs TWO permissions** and `CreateFunctionUrlConfig`
+  grants neither: `lambda:InvokeFunctionUrl` (with
+  `--function-url-auth-type NONE`) *and* `lambda:InvokeFunction`. Without both,
+  every request is `403 AccessDeniedException` before the handler runs. The
+  second `add-permission` must omit `--function-url-auth-type`.
+- `IMG2CYCLE_TOKEN` enables the `x-img2cycle-token` check. It is a filter, not
+  authentication — say so rather than implying the URL is protected.
 - **Do not lower memory below 1536 MB without re-measuring.** Lambda scales
   CPU with memory: 1024 MB makes `face` 50% and `segment` 39% slower while
   saving nothing over 1536 (measured). 1536 leaves 4x headroom over the
