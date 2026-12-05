@@ -199,26 +199,63 @@ One process, three invocations, so the model cache is exercised:
 `face` is the one to watch: the model parse is ~20% of the cold cost and zero
 of the warm cost, which is exactly what the `OnceLock` is for.
 
-### Known dead weight: the AV1 encoder
+### The AVIF encoder: a latent footgun, not just dead weight
 
-`image`'s default features include `avif`, which pulls **`ravif` → `rav1e`** —
-a full AV1 *encoder* — into every binary. img2cycle only ever *decodes*, and
-`image` cannot decode AVIF at all without the `dav1d`/`avif-native` feature.
-`strings` finds 38 `rav1e`/`ravif` markers in the shipped CLI binary. This is
-pure cost: compile time and code size for a path that never runs.
+`image`'s default features include `avif`, and in `image` 0.25 that feature
+controls the **encoder** only. The decoder needs a *different* feature,
+`avif-native` (`dav1d` + `mp4parse`), which is not enabled and whose symbols
+are absent from our binaries. So the two halves are asymmetric in a way that
+matters:
 
-Fixing it properly means listing formats explicitly instead of using default
-features, in **all three** of core, segment and lambda, because features are
-additive across a workspace:
+| Feature | Encoder | Decoder |
+| --- | --- | --- |
+| `avif` (enabled by default) | yes, `ravif` → `rav1e` | **no** |
+| `avif-native` (not enabled) | — | yes, `dav1d` |
+
+`image`'s `reading_enabled()` reports `Avif` as readable when `avif` is on, but
+the decoder factory in `image_reader_type.rs` is gated on `avif-native`. The
+result is that **we can write AVIF and cannot read it back**:
+
+```sh
+img2cycle photo.jpg --mask /tmp/m.avif -o /tmp/o.json   # succeeds, writes 2.7 KB
+img2cycle /tmp/m.avif -o /tmp/rt.json                   # "image format Avif is not supported"
+```
+
+The mask path calls `save()`, which dispatches on the file extension. So
+`--mask out.avif` silently produces a **lossy** AVIF (the default
+`AvifEncoder` quality is 80) of what is supposed to be a binary mask — and
+nothing in the codebase can open it afterwards to check.
+
+Nothing in the repo ever encodes AVIF on purpose. The cost is real but
+small and concentrated, not uniform:
+
+| Binary | `rav1e` markers |
+| --- | --- |
+| `target/debug/img2cycle` | 33 426 |
+| `target/release/img2cycle` | 1 250 |
+| zigbuild CLI (`img2cycle`) | 37 |
+| zigbuild `bootstrap` (Lambda) | **0** |
+
+The Lambda handler passes `default-features = false` to `image`, and feature
+unification is a *workspace* effect, so when it is built alone `ravif` is
+never pulled in. Building the whole workspace together would reintroduce it —
+another reason the Lambda jumpstart. So: removing `rav1e` would not make the
+Lambda artifact smaller today. What it would do is remove the footgun.
+
+If it is fixed, list formats explicitly instead of relying on defaults, in
+**all three** manifests (features are additive across a workspace):
 
 ```toml
+# decode-only: no avif encoder, no lossy mask surprise
 image = { version = "0.25", default-features = false,
           features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
 ```
 
-Not done yet: it touches three manifests and changes what every binary accepts,
-so it should be its own measured change (binary size before/after plus the
-whole test suite) rather than riding along with the Lambda work.
+Two things to decide in the same change: whether AVIF input should be
+supported at all (that means `avif-native`, which is a different and much
+larger dependency), and whether `--mask` should be restricted to lossless
+formats regardless. Not done yet — it touches three manifests and changes what
+every binary accepts, so it belongs in its own measured change.
 
 
 ## Runtime facts to check before writing code

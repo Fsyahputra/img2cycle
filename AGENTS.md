@@ -184,6 +184,14 @@ examples from memory.
 
 ## Code invariants
 
+- **Never add `include_bytes!` for a model.** Models load at runtime; that is
+  an invariant of `img2cycle-segment`, not a packaging detail.
+- **AVIF is write-only in this codebase.** `image`'s `avif` feature (on by
+  default) provides the *encoder*; the decoder lives behind `avif-native`
+  (`dav1d`), which is not enabled. So `--mask out.avif` writes a **lossy**
+  AVIF (quality 80) of a binary mask that nothing here can read back
+  (`image format Avif is not supported`). Do not treat AVIF input as
+  supported. See `docs/deployment.md`.
 - `img2cycle-core` must never depend on `tract-onnx` or know what a face is.
   It receives a `LabeledMask` (one class index per pixel) plus `(label,
   classes)` groups. Face knowledge lives in `img2cycle-segment`.
