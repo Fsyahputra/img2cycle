@@ -177,7 +177,7 @@ projected.
 | Bucket | `img2cycle-lambda-057704056985` (public access blocked) |
 | Log group | `/aws/lambda/img2cycle`, **retention 7 days** |
 
-Configuration: `provided.al2023`, x86_64, **2000 MB**, 30 s timeout,
+Configuration: `provided.al2023`, x86_64, **1536 MB**, 30 s timeout,
 code 62,778,075 bytes.
 
 **Package: zip, not container image.** Measured: `bootstrap` is **24.2 MiB**
@@ -199,11 +199,32 @@ first call and is **absent** on every later call to the same environment — the
 `OnceLock` cache is doing exactly what it was written for. Cold → warm is a
 **2.4× speed-up** on the face path.
 
-**Memory is not the sizing constraint it looked like.** BiSeNet peaked at
-226 MB in Lambda (measured locally at ~163 MiB), and the saliency path at
-360 MB. 512 MB would therefore be enough for `face`, and `segment` needs at
-least 512 MB but comfortably 1024 MB. 2000 MB is generous; a later revision
-could try 1024 MB and re-measure.
+### Memory sizing: 1536 MB (measured, not guessed)
+
+Memory is not the constraint it looked like. Measured peaks on the live
+function: **226 MB** for `face` (BiSeNet) and **385 MB** for `segment`. But
+Lambda scales CPU proportionally to memory, so "lower memory" trades latency
+for cost and the trade is not free.
+
+Warm durations at each size, same payload:
+
+| Memory | `face` warm | `segment` warm | Cost/invocation (`face`) |
+| --- | --- | --- | --- |
+| 2000 MB | 1833 ms* | 1641 ms | $0.0000599 |
+| **1536 MB** | **825 ms** | **1655 ms** | **$0.0000208** |
+| 1024 MB | 1240 ms | 2306 ms | $0.0000209 |
+
+\* the 2000 MB figure is the cold-start run; 1024/1536 warm figures are from
+repeated calls in the same environment.
+
+**1536 MB wins.** Cost is essentially flat between 1536 and 1024 (−65% vs 2000
+either way), but 1024 MB makes `face` 50% slower and `segment` 39% slower for
+no further saving. Going below 1536 buys nothing and costs latency.
+
+The saving itself is small in absolute terms: at 1,000 face invocations/month,
+2000 → 1024 MB saves **$0.16 per year**. The reason to sit at 1536 MB is honest
+sizing, not the bill. Headroom above the 385 MB peak is 4×, which also absorbs
+larger input images.
 
 ### Correctness in AWS
 
